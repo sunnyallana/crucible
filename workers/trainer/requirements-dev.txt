@@ -2,5 +2,5 @@
 # group in pyproject.toml — regenerate that group if you bump these.
 grpcio==1.68.1
 grpcio-tools==1.68.1
-protobuf==5.29.3
+protobuf==5.29.6
 pytest==8.3.4
