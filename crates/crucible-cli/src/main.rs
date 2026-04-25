@@ -116,6 +116,83 @@ enum Command {
     /// eval → promote → audit from a YAML config.
     #[command(subcommand)]
     Loop(LoopCommand),
+
+    /// File-backed audit-pack registry inspection — list / get /
+    /// verify packs, get/set champion alias, walk a lineage chain.
+    #[command(subcommand)]
+    Registry(RegistryCommand),
+}
+
+#[derive(Subcommand)]
+enum RegistryCommand {
+    /// List every pack id stored in the registry, sorted.
+    List {
+        /// Filesystem root of the registry.
+        #[arg(long)]
+        root: PathBuf,
+    },
+
+    /// Print one pack's canonical JSON to stdout. Pipe to `jq` for
+    /// readable inspection.
+    Get {
+        /// Filesystem root of the registry.
+        #[arg(long)]
+        root: PathBuf,
+        /// Pack id to fetch.
+        pack_id: String,
+    },
+
+    /// Verify the signature on a stored pack. Exits 0 valid,
+    /// 2 invalid.
+    Verify {
+        /// Filesystem root of the registry.
+        #[arg(long)]
+        root: PathBuf,
+        /// Pack id to verify.
+        pack_id: String,
+        /// Path to the verifying key (hex-encoded ed25519 public key).
+        #[arg(long)]
+        verifying_key: PathBuf,
+    },
+
+    /// Champion alias inspection / mutation.
+    #[command(subcommand)]
+    Champion(ChampionCommand),
+
+    /// Walk the lineage chain of the current champion for `project`,
+    /// newest-first. Prints one row per ancestor.
+    Walk {
+        /// Filesystem root of the registry.
+        #[arg(long)]
+        root: PathBuf,
+        /// Project whose champion's chain to walk.
+        project: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ChampionCommand {
+    /// Print the current champion's pack id for `project`.
+    /// Empty stdout + exit 3 if no champion is set.
+    Get {
+        /// Filesystem root of the registry.
+        #[arg(long)]
+        root: PathBuf,
+        /// Project name.
+        project: String,
+    },
+
+    /// Set the champion alias for `project` to `pack_id`.
+    /// Atomic on the same filesystem (tmp+rename).
+    Set {
+        /// Filesystem root of the registry.
+        #[arg(long)]
+        root: PathBuf,
+        /// Project name.
+        project: String,
+        /// Pack id to point the alias at.
+        pack_id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -245,6 +322,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
         Command::Loop(sub) => match sub {
             LoopCommand::Run { config } => cmd_loop_run(&config),
         },
+        Command::Registry(sub) => cmd_registry(sub),
     }
 }
 
@@ -612,5 +690,207 @@ fn cmd_trainer_health(addr: &str) -> Result<ExitCode> {
             resp.capabilities.join(", ")
         }
     );
+    Ok(ExitCode::SUCCESS)
+}
+
+// ---------------------------------------------------------------------------
+// registry
+// ---------------------------------------------------------------------------
+
+fn cmd_registry(sub: RegistryCommand) -> Result<ExitCode> {
+    match sub {
+        RegistryCommand::List { root } => cmd_registry_list(&root),
+        RegistryCommand::Get { root, pack_id } => cmd_registry_get(&root, &pack_id),
+        RegistryCommand::Verify {
+            root,
+            pack_id,
+            verifying_key,
+        } => cmd_registry_verify(&root, &pack_id, &verifying_key),
+        RegistryCommand::Champion(c) => match c {
+            ChampionCommand::Get { root, project } => cmd_registry_champion_get(&root, &project),
+            ChampionCommand::Set {
+                root,
+                project,
+                pack_id,
+            } => cmd_registry_champion_set(&root, &project, &pack_id),
+        },
+        RegistryCommand::Walk { root, project } => cmd_registry_walk(&root, &project),
+    }
+}
+
+fn open_registry(root: &std::path::Path) -> Result<crucible_registry::FileRegistry> {
+    crucible_registry::FileRegistry::new(root)
+        .with_context(|| format!("opening registry at {}", root.display()))
+}
+
+fn cmd_registry_list(root: &std::path::Path) -> Result<ExitCode> {
+    let r = open_registry(root)?;
+    let ids = r.list_pack_ids().context("list packs")?;
+    if ids.is_empty() {
+        eprintln!("no packs at {}", root.display());
+        return Ok(ExitCode::SUCCESS);
+    }
+    // One line per pack: id  decision  created-at  digest. Tab-separated
+    // so callers can pipe to `column -t` or grep.
+    println!("PACK_ID\tDECISION\tCREATED_AT\tMODEL_DIGEST");
+    for id in &ids {
+        match r.get_pack(id) {
+            Ok(Some((pack, _sig))) => {
+                let decision = match &pack.promotion_decision {
+                    crucible_core::PromotionDecision::Promote { .. } => "promote",
+                    crucible_core::PromotionDecision::Reject { .. } => "reject",
+                    crucible_core::PromotionDecision::NeedsReview { .. } => "needsReview",
+                };
+                let digest = pack
+                    .training_config
+                    .as_ref()
+                    .map(|tc| tc.model_digest.as_str())
+                    .unwrap_or("-");
+                println!("{}\t{}\t{}\t{}", pack.pack_id, decision, pack.created_at, digest);
+            }
+            Ok(None) => println!("{id}\t<missing>\t-\t-"),
+            Err(e) => println!("{id}\t<corrupt: {e}>\t-\t-"),
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_registry_get(root: &std::path::Path, pack_id: &str) -> Result<ExitCode> {
+    let r = open_registry(root)?;
+    match r.get_pack(pack_id).context("get pack")? {
+        Some((pack, _sig)) => {
+            let bytes = pack
+                .to_canonical_json()
+                .context("serialize canonical JSON")?;
+            std::io::Write::write_all(&mut std::io::stdout(), &bytes)
+                .context("write to stdout")?;
+            println!();
+            Ok(ExitCode::SUCCESS)
+        }
+        None => {
+            eprintln!("no pack {pack_id:?} in {}", root.display());
+            Ok(ExitCode::from(2))
+        }
+    }
+}
+
+fn cmd_registry_verify(
+    root: &std::path::Path,
+    pack_id: &str,
+    verifying_key_path: &std::path::Path,
+) -> Result<ExitCode> {
+    let r = open_registry(root)?;
+    let (pack, sig) = match r.get_pack(pack_id).context("get pack")? {
+        Some(p) => p,
+        None => {
+            eprintln!("no pack {pack_id:?} in {}", root.display());
+            return Ok(ExitCode::from(2));
+        }
+    };
+    let expected_vk = read_key_file(verifying_key_path)?;
+    if expected_vk != sig.public_key {
+        println!(
+            "INVALID  public key mismatch: stored {} vs expected {}",
+            sig.public_key, expected_vk
+        );
+        return Ok(ExitCode::from(2));
+    }
+    match crucible_core::audit::verify(&pack, &sig) {
+        Ok(()) => {
+            println!(
+                "ok  valid signature over pack {} ({}) by {}",
+                pack.pack_id,
+                sig.digest,
+                short(&sig.public_key)
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(err) => {
+            println!("INVALID  {err}");
+            Ok(ExitCode::from(2))
+        }
+    }
+}
+
+fn cmd_registry_champion_get(root: &std::path::Path, project: &str) -> Result<ExitCode> {
+    let r = open_registry(root)?;
+    match r.get_champion(project).context("get champion")? {
+        Some(id) => {
+            println!("{id}");
+            Ok(ExitCode::SUCCESS)
+        }
+        None => {
+            eprintln!("no champion set for {project:?}");
+            // Exit 3 = "valid query but no result" — matches the
+            // NeedsReview / no-trip slots in the rest of the CLI.
+            Ok(ExitCode::from(3))
+        }
+    }
+}
+
+fn cmd_registry_champion_set(
+    root: &std::path::Path,
+    project: &str,
+    pack_id: &str,
+) -> Result<ExitCode> {
+    let r = open_registry(root)?;
+    // Defensive: refuse to point the alias at a pack that isn't in
+    // the registry. The orchestrator should have put_pack'd before
+    // set_champion'ing; a manual override should fail loud if the
+    // operator typo'd a pack id.
+    if r.get_pack(pack_id).context("get pack")?.is_none() {
+        bail!(
+            "refusing to point champion {:?} at pack {:?}: pack is not in the registry",
+            project,
+            pack_id
+        );
+    }
+    r.set_champion(project, pack_id).context("set champion")?;
+    println!("ok  {project} → {pack_id}");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_registry_walk(root: &std::path::Path, project: &str) -> Result<ExitCode> {
+    let r = open_registry(root)?;
+    let champion = match r.get_champion(project).context("get champion")? {
+        Some(id) => id,
+        None => {
+            eprintln!("no champion set for {project:?}");
+            return Ok(ExitCode::from(3));
+        }
+    };
+    let (pack, _sig) = match r.get_pack(&champion).context("get champion pack")? {
+        Some(p) => p,
+        None => {
+            bail!(
+                "champion alias for {project:?} points at {champion:?}, but the pack is missing"
+            );
+        }
+    };
+
+    // Build the chain newest-first: current champion + every entry
+    // from its promotion_history reversed.
+    println!("WHEN\tDECISION\tPACK_ID\tDIGEST");
+    let cur_decision = match &pack.promotion_decision {
+        crucible_core::PromotionDecision::Promote { .. } => "promote",
+        crucible_core::PromotionDecision::Reject { .. } => "reject",
+        crucible_core::PromotionDecision::NeedsReview { .. } => "needsReview",
+    };
+    let cur_digest = pack
+        .training_config
+        .as_ref()
+        .map(|tc| tc.model_digest.as_str())
+        .unwrap_or("-");
+    println!(
+        "{}\t{}\t{}\t{}  ← champion",
+        pack.created_at, cur_decision, pack.pack_id, cur_digest
+    );
+    for ancestor in pack.promotion_history.iter().rev() {
+        let digest = ancestor.model_digest.as_deref().unwrap_or("-");
+        println!(
+            "{}\t{}\t{}\t{}",
+            ancestor.created_at, ancestor.decision, ancestor.pack_id, digest
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }
