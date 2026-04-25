@@ -1,0 +1,53 @@
+# Loop config that exercises the **local** evaluator — the
+# `crucible-evaluator` crate runs the metric operators (ExactMatch,
+# SetMembership, Regex, ToolCallMatch) against an eval set + a
+# per-golden candidate-outputs JSON, producing a real ScoreMatrix.
+#
+# The companion config `support.loop.yaml` uses the **fixed**
+# evaluator (pre-computed scores). Both produce signed audit packs;
+# this one closes the "callers hand in pre-computed scores" gap.
+#
+# Run:
+#   cargo run --bin crucible -- loop run --config examples/support.loop-local.yaml
+#   cargo run --bin crucible -- audit verify \
+#     examples/support.loop-local-audit-pack.json \
+#     examples/support.loop-local-audit-pack.json.sig \
+#     --verifying-key examples/audit-verifying.key
+
+schemaVersion: "1.0"
+
+runId: 018f5a3c-e7b7-7b7b-b001-000000000000
+packId: 018f5a3c-e7b7-7b7b-b001-000000000001
+createdAt: "2026-04-24T14:00:00Z"
+
+modelRef:
+  name: Support triage classifier
+  base: meta-llama/Llama-3.1-8B-Instruct
+  version: v17
+  format: safetensors
+  adapter: lora-r16-a32
+
+evalSetRef:
+  id: 018f5a3c-e7b7-7b7b-a005-000000000000
+  version: "1"
+
+trigger:
+  kind: scheduled
+
+promotionRule: ./support.local-model.yaml
+championScores: ./support.local-champion-scores.json
+
+trainer:
+  kind: fixed
+  modelUri: "memory://dry-run/support-triage/final.safetensors"
+  digest: "sha256:dry-run-support-triage-v17"
+  totalSteps: 5
+
+evaluator:
+  kind: local
+  evalSet: ./support.local-eval.yaml
+  candidateOutputs: ./support.local-candidate-outputs.json
+
+signingKey: ./audit-signing.key
+
+out: ./support.loop-local-audit-pack.json

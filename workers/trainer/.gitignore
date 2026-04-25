@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+
+# gRPC stubs are generated, not committed — scripts/generate_stubs.py
+# emits them from proto/crucible-trainer-v1.proto. CI regenerates on
+# every run so the committed proto is the single source of truth.
+src/crucible_trainer/generated/
+!src/crucible_trainer/generated/__init__.py

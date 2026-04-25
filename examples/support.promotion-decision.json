@@ -1,0 +1,22 @@
+{
+  "decision": "promote",
+  "reasons": [
+    {
+      "check": { "kind": "minEvalSize", "required": 20 },
+      "outcome": "passed",
+      "detail": "paired eval size 20 ≥ 20"
+    },
+    {
+      "metric": "helpfulness",
+      "check": { "kind": "mustNotRegress", "tolerance": 0.2 },
+      "outcome": "passed",
+      "detail": "helpfulness: challenger 3.5450 vs champion 3.5950 over 20 paired goldens — Δ -0.0500 within tolerance 0.2000"
+    },
+    {
+      "metric": "categoryExactMatch",
+      "check": { "kind": "mustBeat", "delta": 0.01, "confidence": 0.95 },
+      "outcome": "passed",
+      "detail": "categoryExactMatch: mean Δ +0.0500 over 20 paired goldens, 95% CI [+0.0500, +0.0500] — lower ≥ δ=0.0100"
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+# Local-eval-friendly promotion rule. Pairs with the 5-golden
+# `support.local-eval.yaml` and the loop config in
+# `support.loop-local.yaml`. Smaller `minEvalSize` than production
+# (production should be 500+); demo-scale is 5.
+#
+# Drops the `helpfulness` (LlmJudge) guardrail because the local
+# evaluator can't score it. When the LLM-judge driver lands, the
+# guardrail goes back in via `mustNotRegressOn`.
+
+schemaVersion: "1.0"
+
+mustBeatOn:
+  - metric: categoryExactMatch
+    delta: 0.05         # challenger must be ≥ 5pp better
+    confidence: 0.95
+
+minEvalSize: 5
+
+onWin:
+  action: promote
+
+onLose:
+  action: notify
+  channel: support-ml-owners

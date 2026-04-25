@@ -1,0 +1,9 @@
+{
+  "identifier": "default",
+  "description": "Permissions Crucible Studio needs at runtime — file dialogs for picking audit packs, plus the default core surface.",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "dialog:allow-open"
+  ]
+}

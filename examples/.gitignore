@@ -1,0 +1,4 @@
+# Live registry state — gets repopulated by `loop run` on every CI
+# (and dev) run. Committed snapshots of pack outputs (e.g.
+# `support.loop-registry-audit-pack.json`) are tracked separately.
+support-registry/

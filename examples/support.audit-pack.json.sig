@@ -1,0 +1,6 @@
+{
+  "algorithm": "ed25519",
+  "publicKey": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+  "digest": "sha256:59ce867e04e2c992c5714c9efa7fa999ce5b59899e2abb07b33f4bb0f2e3c641",
+  "signature": "8f2829683a06b99b87caeaf5855ac50ae2a7b4fe63200b1fb451a4580ab8ff85c009e7a7bd2095af02b7ccbb23b1116488fa1c65b50e71683d9ed36eec6fab0f"
+}

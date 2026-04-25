@@ -1,0 +1,15 @@
+[package]
+name = "crucible-registry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "File-backed registry for Crucible audit packs + champion aliases."
+
+[dependencies]
+crucible-core = { path = "../crucible-core" }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

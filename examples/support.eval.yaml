@@ -1,0 +1,72 @@
+# Sample eval set — a versioned catalog of goldens + metrics, paired
+# with the pipeline in support.crucible.yaml.
+#
+# The eval set is the center of the product (see PLAN.md §2 + §12).
+# Every promotion decision resolves against *this document's*
+# version; bumping it re-starts the champion/challenger conversation.
+#
+# Run:
+#   cargo run --bin crucible -- eval-validate examples/support.eval.yaml
+
+schemaVersion: "1.0"
+id: 018f5a3c-e7b7-7b7b-a001-000000000000
+name: Support triage — golden set v7
+description: |
+  Hand-curated + production-captured tickets labelled with category
+  and urgency. Goldens g001–g499 were picked during the Phase 2
+  design-partner pilot; g500+ are captured automatically from live
+  traffic via the "Capture this" button in the eval workbench.
+
+metrics:
+  categoryExactMatch:
+    kind: exactMatch
+    on: category
+
+  urgencyWithinSet:
+    kind: setMembership
+    on: urgency
+
+  # Optional guardrail metric — scored by an LLM judge using a rubric
+  # that lives outside this file (so the rubric can be versioned on
+  # its own). Threshold 3/5 means a promotion-blocker when violated.
+  helpfulness:
+    kind: llmJudge
+    rubric: ./rubrics/helpful.md
+    scale: "1-5"
+    threshold: 3.0
+
+goldens:
+  - id: g001
+    input: "My printer is offline and I need to print by 5pm"
+    expected:
+      category: Hardware
+      urgency: [high, critical]
+    metrics: [categoryExactMatch, urgencyWithinSet, helpfulness]
+
+  - id: g002
+    input: "Can't VPN from home, access denied when connecting"
+    expected:
+      category: Network
+      urgency: [medium, high]
+    metrics: [categoryExactMatch, urgencyWithinSet]
+
+  - id: g003
+    input: "Please reset the password for Jane Smith (jane.s@corp)"
+    expected:
+      category: Access
+      urgency: [low, medium]
+    metrics: [categoryExactMatch, urgencyWithinSet]
+
+  - id: g004
+    input: "Urgent — server room temperature alarm, rack 17 at 38C"
+    expected:
+      category: Infrastructure
+      urgency: [critical]
+    metrics: [categoryExactMatch, urgencyWithinSet, helpfulness]
+
+  - id: g005
+    input: "Forgot my SAP login, account locked after too many tries"
+    expected:
+      category: Access
+      urgency: [low, medium]
+    metrics: [categoryExactMatch, urgencyWithinSet]

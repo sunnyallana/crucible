@@ -1,0 +1,72 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/crucible-core",
+    "crates/crucible-cli",
+    "crates/crucible-evaluator",
+    "crates/crucible-loop",
+    "crates/crucible-registry",
+    "crates/crucible-testkit",
+    "crates/crucible-worker-client",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["Crucible contributors"]
+rust-version = "1.75"
+
+# Central dep pins. Adding a dep to the workspace here lets member
+# crates pull it via `serde.workspace = true` without redeclaring the
+# version; that's the only way to keep Rust + Python + TS contracts
+# from drifting in a multi-crate codebase.
+[workspace.dependencies]
+anyhow = "1"
+# async-trait for object-safe async methods on driver traits. Native
+# Rust async-in-trait hit 1.75 but doesn't compose with `dyn Trait` —
+# the orchestrator needs trait objects for testability, so the crate
+# is load-bearing.
+async-trait = "0.1"
+clap = { version = "4", features = ["derive"] }
+# ed25519 signing for audit packs. Uses pure-Rust curve25519-dalek;
+# cosign-compatible wire format (cosign accepts ed25519 keys).
+ed25519-dalek = "2"
+schemars = { version = "0.8", features = ["preserve_order"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+prost = "0.13"
+# protoc shipped as a pure-Rust build-dependency so neither dev
+# machines nor CI need a system protoc install. tonic-build points at
+# the PROTOC env var we set in each build.rs.
+protoc-bin-vendored = "3"
+# Used by the Regex metric operator. Pinned for byte-reproducible
+# behaviour — matching semantics changed between 1.x bumps in 2024.
+regex = "1.10"
+# Explicit SHA-256 digests for audit-pack content fingerprints.
+# ed25519 hashes internally but auditors expect a visible SHA-256
+# alongside the signature envelope.
+sha2 = "0.10"
+thiserror = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "io-util"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+# gRPC client + server for the Rust↔Python trainer boundary.
+# Boundary contract: proto/crucible-trainer-v1.proto.
+tonic = "0.12"
+tonic-build = "0.12"
+# Structured logging / spans. tracing is the standard Rust async
+# observability crate; subscriber is only needed in binary + test
+# crates. Orchestrator wraps every phase in a span so correlation
+# ids flow through without manual threading.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+# Used by the registry crate's tests for ephemeral on-disk fixtures.
+# Production registry storage is plain `std::fs` — no tempfile dep
+# in the runtime path.
+tempfile = "3"
+uuid = { version = "1", features = ["serde", "v4", "v7"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

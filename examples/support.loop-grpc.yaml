@@ -1,0 +1,66 @@
+# Loop config that drives a **live Python trainer worker** over gRPC.
+#
+# Pairs with the Python worker shipped under `workers/trainer/`. Start
+# the worker first (in another terminal):
+#
+#   cd workers/trainer
+#   python -m crucible_trainer --bind 127.0.0.1:50051
+#
+# Then run the loop pointed at that endpoint:
+#
+#   cargo run --bin crucible -- loop run --config examples/support.loop-grpc.yaml
+#
+# The Python worker today is a CPU dry-run — it streams a scripted
+# Init → 5×Step → Checkpoint → Completion sequence and the loop folds
+# the Completion into a TrainedModel. When real training lands behind
+# the same `Trainer` service contract this config is the same.
+
+schemaVersion: "1.0"
+
+runId: 018f5a3c-e7b7-7b7b-c000-000000000000
+packId: 018f5a3c-e7b7-7b7b-c000-000000000001
+createdAt: "2026-04-24T16:00:00Z"
+
+modelRef:
+  name: Support triage classifier
+  base: meta-llama/Llama-3.1-8B-Instruct
+  version: v19-grpc-demo
+  format: safetensors
+  adapter: lora-r16-a32
+
+evalSetRef:
+  id: 018f5a3c-e7b7-7b7b-a005-000000000000
+  version: "1"
+
+trigger:
+  kind: scheduled
+
+promotionRule: ./support.local-model.yaml
+championScores: ./support.local-champion-scores.json
+
+trainer:
+  kind: grpc
+  addr: 127.0.0.1:50051
+  # The driver auto-prefixes bare host:port with http://. Connect
+  # timeout defaults to 5s when omitted; raise it for slow container
+  # starts or remote workers.
+  connectTimeoutSecs: 10
+  request:
+    baseModel: meta-llama/Llama-3.1-8B-Instruct
+    adapter:
+      kind: lora
+      r: 16
+      alpha: 32
+    datasetRef: tickets.prod@2026-04-24
+    epochs: 1
+    batchSize: 4
+    seedMaterial: crucible.support-triage.grpc-demo
+
+evaluator:
+  kind: local
+  evalSet: ./support.local-eval.yaml
+  candidateOutputs: ./support.local-candidate-outputs.json
+
+signingKey: ./audit-signing.key
+
+out: ./support.loop-grpc-audit-pack.json

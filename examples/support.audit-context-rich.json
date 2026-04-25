@@ -1,0 +1,73 @@
+{
+  "packId": "018f5a3c-e7b7-7b7b-a003-000000000099",
+  "createdAt": "2026-04-24T13:30:00Z",
+  "modelRef": {
+    "name": "Support triage classifier",
+    "base": "meta-llama/Llama-3.1-8B-Instruct",
+    "version": "v17",
+    "format": "safetensors",
+    "adapter": "lora-r16-a32"
+  },
+  "evalSetRef": {
+    "id": "018f5a3c-e7b7-7b7b-a001-000000000000",
+    "version": "7"
+  },
+
+  "dataProvenance": {
+    "datasets": [
+      {
+        "id": "tickets.prod",
+        "version": "2026-04-24",
+        "contentDigest": "sha256:1c4a9b3f0a8a7e2d5c1f6e0b9a8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c",
+        "sampleCount": 12345,
+        "redactedFields": ["email", "phone", "ssn"],
+        "consentBasis": "GDPR Article 6(1)(f) — legitimate interest, internal IT support",
+        "capturedAt": "2026-04-24T11:30:00Z"
+      },
+      {
+        "id": "support.kb.curated",
+        "version": "2026-q1",
+        "contentDigest": "sha256:2d5b0c4e1b9b8f3e6d2c7f1c0a9b8d7e6f5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d",
+        "sampleCount": 487,
+        "redactedFields": [],
+        "capturedAt": "2026-03-31T00:00:00Z"
+      }
+    ]
+  },
+
+  "trainingConfig": {
+    "runId": "018f5a3c-e7b7-7b7b-b000-000000000000",
+    "baseModel": "meta-llama/Llama-3.1-8B-Instruct@d7a8b3c",
+    "adapter": { "kind": "lora", "r": 16, "alpha": 32 },
+    "epochs": 3,
+    "batchSize": 16,
+    "seedMaterial": "crucible.support-triage.run-018f5a3c.seed",
+    "totalSteps": 1530,
+    "modelDigest": "sha256:b3a8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8",
+    "modelUri": "s3://crucible-prod/models/support-triage/v17/final.safetensors"
+  },
+
+  "promotionHistory": [
+    {
+      "packId": "018f5a3c-e7b7-7b7b-a003-historical01",
+      "createdAt": "2026-04-17T12:00:00Z",
+      "decision": "promote",
+      "modelDigest": "sha256:0a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5",
+      "parentPackId": "018f5a3c-e7b7-7b7b-a003-historical00"
+    },
+    {
+      "packId": "018f5a3c-e7b7-7b7b-a003-historical00",
+      "createdAt": "2026-04-10T12:00:00Z",
+      "decision": "promote",
+      "modelDigest": "sha256:f1e2d3c4b5a6978869584736251403f0e1d2c3b4a596877665544332211000ff"
+    }
+  ],
+
+  "revertInstructions": {
+    "previousChampionPackId": "018f5a3c-e7b7-7b7b-a003-historical01",
+    "previousChampionModelUri": "s3://crucible-prod/models/support-triage/v16/final.safetensors",
+    "previousChampionDigest": "sha256:0a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5",
+    "aliasSwapCommand": "crucible registry alias-swap support-triage --to 018f5a3c-e7b7-7b7b-a003-historical01",
+    "notes": "Swap is atomic. Validate via /healthz on the inference service before declaring done. Notify #support-ml-owners if rollback exceeds 60s."
+  }
+}

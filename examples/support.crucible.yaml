@@ -1,0 +1,101 @@
+# Sample pipeline — the worked example from PLAN.md §9.
+#
+# Fine-tune a Llama-3.1 classifier on ServiceNow incident tickets,
+# score against a versioned eval set, auto-promote on a rule, emit a
+# signed audit pack on promotion.
+#
+# At Phase 0 this document parses and validates. The operator kinds
+# below are placeholders — their config schemas arrive with the
+# trainer / evaluator / promote / audit operators in Phases 1–6.
+#
+# Run:
+#   cargo run --bin crucible -- validate examples/support.crucible.yaml
+
+schemaVersion: "1.0"
+id: 018f5a3c-e7b7-7b7b-a000-000000000000
+name: Support ticket triage
+description: |
+  Classify incoming ServiceNow incidents into category + urgency.
+  Retrain weekly on cron, plus whenever embedding drift over the
+  ticket body distribution trips 0.08.
+
+triggers:
+  - kind: cron
+    cron: "0 3 * * SUN"
+
+  - kind: driftSignal
+    signal: embeddingMMD
+    dataset: tickets.prod
+    threshold: 0.08
+    window: 7d
+    cooldown: 24h
+
+nodes:
+  - id: src
+    kind: source.servicenow
+    name: ServiceNow incidents
+    config:
+      instance: prod
+      table: incidents
+      redactPII: true
+
+  - id: split
+    kind: transform.split
+    config:
+      strategy: stratified
+      testSize: 0.2
+      stratifyOn: category
+
+  - id: train
+    kind: train.hf.causalLM
+    config:
+      base: meta-llama/Llama-3.1-8B-Instruct
+      adapter:
+        kind: lora
+        r: 16
+        alpha: 32
+      epochs: 3
+      batchSize: 16
+      textField: body
+
+  - id: eval
+    kind: eval.run
+    config:
+      evalSet: ./eval-sets/support.eval.yaml
+      judge: local
+
+  - id: promote
+    kind: promote.decide
+    config:
+      rule: ./promotion-rules/support.model.yaml
+      onRejected: notifyOwner
+
+  - id: audit
+    kind: audit.emit
+    config:
+      format: [pdf, json, signedTar]
+
+edges:
+  - id: e1
+    from: { node: src,   port: out }
+    to:   { node: split, port: in }
+
+  - id: e2
+    from: { node: split, port: train }
+    to:   { node: train, port: in }
+
+  - id: e3
+    from: { node: split, port: test }
+    to:   { node: eval,  port: test }
+
+  - id: e4
+    from: { node: train,   port: model }
+    to:   { node: eval,    port: model }
+
+  - id: e5
+    from: { node: eval,    port: model }
+    to:   { node: promote, port: in }
+
+  - id: e6
+    from: { node: promote, port: promoted }
+    to:   { node: audit,   port: in }

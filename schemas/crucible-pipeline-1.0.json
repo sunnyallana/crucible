@@ -1,0 +1,312 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Pipeline",
+  "description": "A Crucible pipeline document (.crucible.yaml)",
+  "type": "object",
+  "required": [
+    "id",
+    "name",
+    "nodes",
+    "schemaVersion"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "description": "Document schema version. Must equal [`crate::SCHEMA_VERSION`].",
+      "type": "string"
+    },
+    "id": {
+      "description": "Stable unique id (UUIDv4/v7 recommended).",
+      "type": "string"
+    },
+    "name": {
+      "description": "Human-facing pipeline name.",
+      "type": "string"
+    },
+    "description": {
+      "description": "Optional long description.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "parameters": {
+      "description": "Declared parameters, resolved at run time.",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Parameter"
+      }
+    },
+    "triggers": {
+      "description": "Triggers that fire the pipeline without user interaction. An empty list means the pipeline is manual-only.",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Trigger"
+      }
+    },
+    "nodes": {
+      "description": "Operator instances that make up the graph.",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Node"
+      }
+    },
+    "edges": {
+      "description": "Directed edges between node ports.",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Edge"
+      }
+    },
+    "metadata": {
+      "description": "Free-form metadata. Never load-bearing for execution."
+    }
+  },
+  "definitions": {
+    "Parameter": {
+      "description": "A declared pipeline parameter, bound at run time from the run context.",
+      "type": "object",
+      "required": [
+        "name",
+        "type"
+      ],
+      "properties": {
+        "name": {
+          "description": "Parameter identifier — referenced as `${name}` inside configs.",
+          "type": "string"
+        },
+        "type": {
+          "description": "Declared type. Validation that values match their declared type happens at `resolve` time in the orchestrator, not here.",
+          "type": "string"
+        },
+        "default": {
+          "description": "Optional default when the run context doesn't supply a value."
+        },
+        "description": {
+          "description": "Human-facing description shown in the UI.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "required": {
+          "description": "When `true`, the run context must supply a value; `default` is ignored.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
+    "Trigger": {
+      "description": "Triggers fire a pipeline without a human clicking Run.\n\n`DriftSignal` is the interesting one — see `PLAN.md` §2. Cron is there because it's expected; `Manual` and `Webhook` round out the set of common run initiators.",
+      "oneOf": [
+        {
+          "description": "Quartz-style 7-field CRON: `sec min hour dom month dow year`.",
+          "type": "object",
+          "required": [
+            "cron",
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "cron"
+              ]
+            },
+            "cron": {
+              "description": "The cron expression.",
+              "type": "string"
+            }
+          }
+        },
+        {
+          "description": "Fire when a drift signal over `dataset` crosses `threshold`.",
+          "type": "object",
+          "required": [
+            "dataset",
+            "kind",
+            "signal",
+            "threshold",
+            "window"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "driftSignal"
+              ]
+            },
+            "signal": {
+              "description": "Signal name (e.g. `embeddingMMD`, `evalScorePSI`, `feedbackScore`, `nullRate`).",
+              "type": "string"
+            },
+            "dataset": {
+              "description": "Named dataset the signal is computed over.",
+              "type": "string"
+            },
+            "threshold": {
+              "description": "Trigger threshold — signal value must exceed this to fire.",
+              "type": "number",
+              "format": "double"
+            },
+            "window": {
+              "description": "Rolling window the signal is averaged over (e.g. `7d`).",
+              "type": "string"
+            },
+            "cooldown": {
+              "description": "Minimum gap between two consecutive fires (e.g. `24h`).",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        {
+          "description": "Human-initiated only — never fires on its own.",
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "manual"
+              ]
+            }
+          }
+        },
+        {
+          "description": "HTTP POST to a caller-provided URL fires the pipeline.",
+          "type": "object",
+          "required": [
+            "kind",
+            "url"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "webhook"
+              ]
+            },
+            "url": {
+              "description": "Target URL.",
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "Node": {
+      "description": "One operator instance in the pipeline.",
+      "type": "object",
+      "required": [
+        "id",
+        "kind"
+      ],
+      "properties": {
+        "id": {
+          "description": "Stable id, unique within the pipeline.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Operator kind discriminant (`source.csv`, `train.hf.causalLM`, `eval.run`, `promote.decide`, `audit.emit`, …). Open string — validated against the registered operator set at load time.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Optional display name shown on the canvas. Falls back to `kind` when absent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "position": {
+          "description": "Canvas position. UI hint only — never load-bearing.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Position"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "config": {
+          "description": "Operator-specific configuration. Shape depends on `kind`. Validated against the operator's registered config schema by the runtime — this crate doesn't introspect it."
+        }
+      }
+    },
+    "Position": {
+      "description": "A node's canvas position, in flow-space pixels.",
+      "type": "object",
+      "required": [
+        "x",
+        "y"
+      ],
+      "properties": {
+        "x": {
+          "description": "Horizontal coordinate.",
+          "type": "number",
+          "format": "double"
+        },
+        "y": {
+          "description": "Vertical coordinate.",
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "Edge": {
+      "description": "A directed connection between two ports.",
+      "type": "object",
+      "required": [
+        "from",
+        "id",
+        "to"
+      ],
+      "properties": {
+        "id": {
+          "description": "Stable id, unique within the pipeline.",
+          "type": "string"
+        },
+        "from": {
+          "description": "Upstream port.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/PortRef"
+            }
+          ]
+        },
+        "to": {
+          "description": "Downstream port.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/PortRef"
+            }
+          ]
+        }
+      }
+    },
+    "PortRef": {
+      "description": "A reference to a specific port on a specific node.",
+      "type": "object",
+      "required": [
+        "node",
+        "port"
+      ],
+      "properties": {
+        "node": {
+          "description": "Node id the port belongs to.",
+          "type": "string"
+        },
+        "port": {
+          "description": "Port name (e.g. `in`, `out`, `model`, `train`, `test`).",
+          "type": "string"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,13 @@
+# Generated artifacts
+node_modules/
+dist/
+*.tsbuildinfo
+.DS_Store
+
+# Tauri build artifacts
+src-tauri/target/
+src-tauri/gen/
+
+# Editor noise
+.vscode/
+.idea/

@@ -1,0 +1,60 @@
+# Local-eval-friendly eval set. Uses only operators implemented by
+# `crucible-evaluator` today (ExactMatch, SetMembership). Pairs with
+# `support.local-candidate-outputs.json` and the `evaluator.kind:
+# local` variant in `support.loop-local.yaml`.
+#
+# A more complete eval set lives in `support.eval.yaml` — that one
+# also declares an LlmJudge "helpfulness" metric, which the local
+# evaluator deliberately fails closed on (it needs an LLM, which
+# isn't shipped CPU-only).
+
+schemaVersion: "1.0"
+id: 018f5a3c-e7b7-7b7b-a005-000000000000
+name: Support triage — local-eval-friendly subset
+description: |
+  Five-golden subset using only CPU-runnable metric operators.
+
+metrics:
+  categoryExactMatch:
+    kind: exactMatch
+    on: category
+
+  urgencyWithinSet:
+    kind: setMembership
+    on: urgency
+
+goldens:
+  - id: g001
+    input: "My printer is offline and I need to print by 5pm"
+    expected:
+      category: Hardware
+      urgency: [high, critical]
+    metrics: [categoryExactMatch, urgencyWithinSet]
+
+  - id: g002
+    input: "Can't VPN from home, access denied when connecting"
+    expected:
+      category: Network
+      urgency: [medium, high]
+    metrics: [categoryExactMatch, urgencyWithinSet]
+
+  - id: g003
+    input: "Please reset the password for Jane Smith"
+    expected:
+      category: Access
+      urgency: [low, medium]
+    metrics: [categoryExactMatch, urgencyWithinSet]
+
+  - id: g004
+    input: "Urgent — server room temperature alarm, rack 17 at 38C"
+    expected:
+      category: Infrastructure
+      urgency: [critical]
+    metrics: [categoryExactMatch, urgencyWithinSet]
+
+  - id: g005
+    input: "Forgot my SAP login, account locked after too many tries"
+    expected:
+      category: Access
+      urgency: [low, medium]
+    metrics: [categoryExactMatch, urgencyWithinSet]

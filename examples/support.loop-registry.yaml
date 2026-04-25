@@ -1,0 +1,62 @@
+# Loop config that exercises the **registry** path — the CLI reads
+# the previous champion from a file-backed registry, populates the
+# new pack's `promotion_history` + `revert_instructions` via
+# `crucible-registry::prepare_lineage`, then writes the new pack +
+# swaps the champion alias on a Promote outcome.
+#
+# The first run on a fresh registry has no previous champion; the
+# emitted pack has empty `promotion_history` and no revert. Subsequent
+# runs walk the chain — each pack records its predecessor.
+#
+# Run (first time on a clean registry):
+#   rm -rf examples/support-registry
+#   cargo run --bin crucible -- loop run --config examples/support.loop-registry.yaml
+#   cat examples/support-registry/champions/support-triage.txt
+#
+# Then bump the packId / runId in this file and re-run to see the
+# chain extend.
+
+schemaVersion: "1.0"
+
+runId: 018f5a3c-e7b7-7b7b-b002-000000000000
+packId: 018f5a3c-e7b7-7b7b-b002-000000000001
+createdAt: "2026-04-24T15:00:00Z"
+
+modelRef:
+  name: Support triage classifier
+  base: meta-llama/Llama-3.1-8B-Instruct
+  version: v18
+  format: safetensors
+  adapter: lora-r16-a32
+
+evalSetRef:
+  id: 018f5a3c-e7b7-7b7b-a005-000000000000
+  version: "1"
+
+trigger:
+  kind: scheduled
+
+promotionRule: ./support.local-model.yaml
+championScores: ./support.local-champion-scores.json
+
+trainer:
+  kind: fixed
+  modelUri: "memory://dry-run/support-triage/v18.safetensors"
+  digest: "sha256:dry-run-support-triage-v18"
+  totalSteps: 5
+
+evaluator:
+  kind: local
+  evalSet: ./support.local-eval.yaml
+  candidateOutputs: ./support.local-candidate-outputs.json
+
+signingKey: ./audit-signing.key
+
+# Registry block — when present, the loop run integrates with
+# crucible-registry: pre-load champion → populate lineage →
+# emit pack → put pack → swap champion.
+registry:
+  path: ./support-registry
+  project: support-triage
+
+out: ./support.loop-registry-audit-pack.json

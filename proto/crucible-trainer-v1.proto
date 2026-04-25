@@ -1,0 +1,177 @@
+// Trainer-worker gRPC contract — v1.
+//
+// Single source of truth for the Rust ↔ Python boundary. The Rust
+// orchestrator speaks this protocol to the Python trainer worker;
+// both sides regenerate stubs whenever this file changes.
+//
+// Transport: UDS on single-box on-prem, network gRPC in K8s.
+// See PLAN.md §5 (stack partition) and §14 Phase 1.
+//
+// Scope of v1:
+//   * HealthCheck — worker identifies itself and its capabilities.
+//     Always safe to call.
+//   * StartTraining — streaming RPC; the worker emits progress events
+//     until the run completes or fails. Real training arrives with a
+//     GPU; today the shipped Python skeleton responds with a scripted
+//     sequence of mock events so the contract is exercisable CPU-only.
+//
+// Out of v1: StopRun, GetCheckpoint, StreamEmbeddings (for drift),
+// EvaluateRun. These land as follow-ons when their Rust-side callers
+// exist. Each new RPC is an additive change — adding a message or
+// field is backward-compatible; renaming or renumbering is not.
+
+syntax = "proto3";
+
+package crucible.trainer.v1;
+
+// ---------------------------------------------------------------------------
+// Service
+// ---------------------------------------------------------------------------
+
+service Trainer {
+  // Liveness + capability report. Use on connect to confirm the
+  // worker version matches what the orchestrator expects.
+  rpc HealthCheck (HealthCheckRequest) returns (HealthCheckResponse);
+
+  // Start a training run. Returns a stream of progress events; the
+  // stream closes when the run finishes (success or failure). The
+  // orchestrator decides retry / abort / promote-challenger based on
+  // the final event.
+  rpc StartTraining (TrainingRequest) returns (stream TrainingProgress);
+}
+
+// ---------------------------------------------------------------------------
+// Health
+// ---------------------------------------------------------------------------
+
+message HealthCheckRequest {}
+
+message HealthCheckResponse {
+  // Worker version string, e.g. "0.1.0-cpu-stub". Free-form but
+  // semver-shaped is encouraged.
+  string version = 1;
+
+  // Declared capabilities. The orchestrator filters workers by
+  // these before routing a run. Known values today:
+  //   "cpu-dry-run"   — serves the mock scripted StartTraining
+  //                     response; useful for wiring + smoke tests.
+  //   "cuda"          — real GPU training available.
+  //   "lora"          — supports LoRA adapter config.
+  //   "qlora"         — supports QLoRA adapter config.
+  //   "full-finetune" — supports unfrozen fine-tuning.
+  // Unknown capability names must be tolerated (forward-compat).
+  repeated string capabilities = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Training request
+// ---------------------------------------------------------------------------
+
+message TrainingRequest {
+  // Orchestrator-assigned run id — echoed back in every
+  // TrainingProgress so multiplexed streams stay attributable.
+  string run_id = 1;
+
+  // Base model ref (e.g. "meta-llama/Llama-3.1-8B-Instruct").
+  string base_model = 2;
+
+  AdapterConfig adapter = 3;
+
+  // Opaque dataset reference — resolved by the worker against its
+  // dataset registry. Format depends on the registry (URI, content
+  // digest, etc.); v1 just pins it as a string.
+  string dataset_ref = 4;
+
+  uint32 epochs = 5;
+  uint32 batch_size = 6;
+
+  // Deterministic seed material. Not a single u64 because different
+  // framework layers want their own seeds (torch, numpy, CUDA, data
+  // shuffling). Worker is free to hash this to whatever its runtime
+  // consumes — but MUST use it consistently so two runs with the
+  // same seed_material produce byte-identical checkpoints, which is
+  // load-bearing for audit-pack byte-reproducibility.
+  string seed_material = 7;
+}
+
+message AdapterConfig {
+  // Adapter family: "lora" | "qlora" | "full" (full finetune).
+  string kind = 1;
+
+  // LoRA / QLoRA rank.
+  uint32 r = 2;
+
+  // LoRA / QLoRA alpha.
+  uint32 alpha = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Training progress stream
+// ---------------------------------------------------------------------------
+
+// Every event the worker emits during a training run. `phase` is a
+// oneof so each event has exactly one shape — the Rust side switches
+// on the variant and the Python side never emits two shapes in one
+// message.
+message TrainingProgress {
+  // The run this event belongs to. Always present.
+  string run_id = 1;
+
+  oneof phase {
+    InitPhase init = 2;
+    StepMetrics step = 3;
+    Checkpoint checkpoint = 4;
+    Completion completion = 5;
+    Failure failure = 6;
+  }
+}
+
+// First event. Resolves references the orchestrator couldn't
+// pre-resolve (e.g. a base-model lookup) and fixes the total-step
+// count so progress bars are well-defined.
+message InitPhase {
+  // Canonical form of `base_model` after the worker resolved it
+  // (e.g. pinned revision, local cache path).
+  string base_model_resolved = 1;
+  uint64 total_steps = 2;
+}
+
+// Per-step metrics. Emitted at the worker's chosen cadence — every
+// step for a dry run, every N steps for a real run.
+message StepMetrics {
+  uint64 step = 1;
+  double loss = 2;
+  double grad_norm = 3;
+  uint64 tokens_per_second = 4;
+}
+
+// A checkpoint was written to object storage.
+message Checkpoint {
+  uint64 step = 1;
+
+  // Object-store URI — e.g. "s3://bucket/runs/<id>/ckpt-<step>.safetensors".
+  string checkpoint_uri = 2;
+}
+
+// Terminal success. No more events after this.
+message Completion {
+  // Final model artifact URI.
+  string model_uri = 1;
+
+  // Content digest, "sha256:<hex>" form (matches audit-pack +
+  // sigstore convention).
+  string digest = 2;
+
+  uint64 total_steps = 3;
+}
+
+// Terminal failure. No more events after this.
+message Failure {
+  string reason = 1;
+
+  // "true" / "false" hint so the orchestrator can decide retry.
+  // String rather than bool so future worker versions can emit
+  // richer guidance ("retry-after-30s", "requires-larger-gpu")
+  // without breaking wire compat.
+  string recoverable = 2;
+}

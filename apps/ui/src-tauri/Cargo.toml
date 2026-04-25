@@ -1,0 +1,30 @@
+# Empty `[workspace]` stops Cargo from walking up the tree and
+# attaching this crate to the root workspace. The Tauri shell is
+# intentionally outside `crates/crucible-*` — its build script
+# generates `gen/` and the release path produces hundreds of MB of
+# platform binaries; mixing that with the library build cache
+# balloons the workspace tree. The crate still uses a path dep on
+# `crucible-core` so type changes ripple correctly.
+[workspace]
+
+[package]
+name = "crucible-studio"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Crucible Studio - Tauri 2 shell + audit-pack viewer."
+[lib]
+name = "crucible_studio_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.0", features = [] }
+
+[dependencies]
+crucible-core = { path = "../../../crates/crucible-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+tauri = { version = "2.1", features = [] }
+tauri-plugin-dialog = "2.0"
+thiserror = "1"

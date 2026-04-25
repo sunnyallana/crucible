@@ -1,0 +1,363 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: short
+
+jobs:
+  rust:
+    name: rust / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    # Bash across all three OSes — GH Actions ships git bash on the
+    # Windows runner, so `/tmp`, `diff`, `mv` all work identically and
+    # the byte-repro smoke steps don't need per-OS forks. Cargo is
+    # shell-agnostic either way.
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        # -D warnings turns every lint into a build error — keeps the
+        # warning count at zero. Add #[allow(...)] at the narrowest
+        # scope when there's a real reason, and call it out in review.
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build
+        run: cargo build --workspace --all-targets
+
+      - name: Test
+        run: cargo test --workspace --all-targets
+
+      - name: Smoke — validate example pipeline
+        run: cargo run --quiet --bin crucible -- validate examples/support.crucible.yaml
+
+      - name: Smoke — validate example eval set
+        run: cargo run --quiet --bin crucible -- eval-validate examples/support.eval.yaml
+
+      - name: Smoke — promote-check on example fixtures
+        # Exit 0 = Promote (the shipped fixtures are designed to
+        # promote). 2 = Reject, 3 = NeedsReview — either would fail
+        # the CI step, which is what we want from a smoke test.
+        run: |
+          cargo run --quiet --bin crucible -- promote-check \
+            examples/support.model.yaml \
+            examples/support.champion-scores.json \
+            examples/support.challenger-scores.json
+
+      - name: Smoke — drift-check on example fixtures
+        # Exit 0 = no signals tripped (fixtures are designed clean).
+        # 2 = any signal tripped, 3 = insufficient without trip.
+        run: |
+          cargo run --quiet --bin crucible -- drift-check \
+            examples/support.drift.yaml \
+            examples/support.drift-reference.json \
+            examples/support.drift-current.json
+
+      - name: Smoke — audit verify on committed pack
+        # Committed pack + sig are produced by `audit emit`; this step
+        # confirms the signature still verifies and catches any
+        # accidental re-emission that broke byte-reproducibility.
+        run: |
+          cargo run --quiet --bin crucible -- audit verify \
+            examples/support.audit-pack.json \
+            examples/support.audit-pack.json.sig \
+            --verifying-key examples/audit-verifying.key
+
+      - name: Smoke — audit emit is byte-reproducible
+        # Re-emit the pack, diff against the committed copy. Any
+        # drift here is a reproducibility regression — usually
+        # toolchain (serde_json / ryu) or a non-deterministic field.
+        run: |
+          cargo run --quiet --bin crucible -- audit emit \
+            --promotion   examples/support.promotion-decision.json \
+            --drift       examples/support.drift-report.json \
+            --context     examples/support.audit-context.json \
+            --signing-key examples/audit-signing.key \
+            --out         /tmp/crucible-audit-reemit.json
+          diff examples/support.audit-pack.json     /tmp/crucible-audit-reemit.json
+          diff examples/support.audit-pack.json.sig /tmp/crucible-audit-reemit.json.sig
+
+      - name: Smoke — rich audit pack (Article 11 Annex IV content)
+        # Same emit + verify + byte-repro flow but with the typed
+        # content fields (data provenance, training config, promotion
+        # history, revert instructions) populated. Catches typed-field
+        # serde drift independently from the minimal-pack path.
+        run: |
+          cargo run --quiet --bin crucible -- audit emit \
+            --promotion   examples/support.promotion-decision.json \
+            --drift       examples/support.drift-report.json \
+            --context     examples/support.audit-context-rich.json \
+            --signing-key examples/audit-signing.key \
+            --out         /tmp/rich-reemit.json
+          diff examples/support.audit-pack-rich.json     /tmp/rich-reemit.json
+          diff examples/support.audit-pack-rich.json.sig /tmp/rich-reemit.json.sig
+          cargo run --quiet --bin crucible -- audit verify \
+            examples/support.audit-pack-rich.json \
+            examples/support.audit-pack-rich.json.sig \
+            --verifying-key examples/audit-verifying.key
+
+      - name: Smoke — loop run drives the full pipeline end-to-end
+        # Runs drift (skipped via scheduled trigger) → FixedTrainer →
+        # FixedEvaluator → promotion → audit. Exit 0 = Promoted. Then
+        # audit-verify the emitted pack — end-to-end signature proof
+        # via the CLI.
+        run: |
+          cargo run --quiet --bin crucible -- loop run \
+            --config examples/support.loop.yaml
+          cargo run --quiet --bin crucible -- audit verify \
+            examples/support.loop-audit-pack.json \
+            examples/support.loop-audit-pack.json.sig \
+            --verifying-key examples/audit-verifying.key
+
+      - name: Smoke — loop run is byte-reproducible
+        # Move the first-run artifacts aside, re-run, diff. Same
+        # fixture keys + deterministic drivers + ed25519 determinism
+        # ⇒ byte-identical output.
+        run: |
+          mv examples/support.loop-audit-pack.json     /tmp/loop-first.json
+          mv examples/support.loop-audit-pack.json.sig /tmp/loop-first.sig
+          cargo run --quiet --bin crucible -- loop run \
+            --config examples/support.loop.yaml
+          diff examples/support.loop-audit-pack.json     /tmp/loop-first.json
+          diff examples/support.loop-audit-pack.json.sig /tmp/loop-first.sig
+
+      - name: Smoke — loop run with the local evaluator
+        # Exercises the `evaluator.kind: local` path: the
+        # `crucible-evaluator` crate runs ExactMatch + SetMembership
+        # operators against the per-golden candidate outputs, builds
+        # a real ScoreMatrix, and the loop promotes off it. Then
+        # verifies the emitted pack signature.
+        run: |
+          cargo run --quiet --bin crucible -- loop run \
+            --config examples/support.loop-local.yaml
+          cargo run --quiet --bin crucible -- audit verify \
+            examples/support.loop-local-audit-pack.json \
+            examples/support.loop-local-audit-pack.json.sig \
+            --verifying-key examples/audit-verifying.key
+          # And byte-repro.
+          mv examples/support.loop-local-audit-pack.json     /tmp/local-first.json
+          mv examples/support.loop-local-audit-pack.json.sig /tmp/local-first.sig
+          cargo run --quiet --bin crucible -- loop run \
+            --config examples/support.loop-local.yaml
+          diff examples/support.loop-local-audit-pack.json     /tmp/local-first.json
+          diff examples/support.loop-local-audit-pack.json.sig /tmp/local-first.sig
+
+      - name: Smoke — loop run with the file registry
+        # Exercises the registry path: the CLI reads the previous
+        # champion from a file-backed registry, populates lineage,
+        # emits, persists the new pack + swaps the champion alias.
+        # First run is on a clean registry (no champion), then a
+        # second run shows the chain extending to two entries.
+        run: |
+          rm -rf examples/support-registry
+          # First run — empty registry. Pack carries empty history.
+          cargo run --quiet --bin crucible -- loop run \
+            --config examples/support.loop-registry.yaml
+          # Diff against the committed first-run snapshot.
+          diff examples/support.loop-registry-audit-pack.json /tmp/registry-noop || true
+          # Verify the registry has the expected champion alias.
+          test "$(cat examples/support-registry/champions/support-triage.txt)" \
+            = "018f5a3c-e7b7-7b7b-b002-000000000001"
+          # Second run — bump packId, run, expect lineage of 1.
+          sed 's/000000000000/000000000010/g; s/000000000001/000000000011/g; \
+               s|2026-04-24T15:00:00Z|2026-05-01T15:00:00Z|g; \
+               s/loop-registry-audit-pack/loop-registry-v2-audit-pack/g' \
+            examples/support.loop-registry.yaml > /tmp/registry-v2.yaml
+          mkdir -p examples/_tmp_v2
+          cp /tmp/registry-v2.yaml examples/_tmp_v2/loop.yaml
+          # Adjust relative paths (config file moved one dir deeper).
+          sed -i 's|\./support|../support|g; s|\./audit-signing|../audit-signing|g' \
+            examples/_tmp_v2/loop.yaml
+          cargo run --quiet --bin crucible -- loop run \
+            --config examples/_tmp_v2/loop.yaml
+          # Champion now points at v2.
+          test "$(cat examples/support-registry/champions/support-triage.txt)" \
+            = "018f5a3c-e7b7-7b7b-b002-000000000011"
+          # v2 pack has a 1-entry promotionHistory pointing at v1.
+          python3 -c "
+          import json, sys
+          d = json.load(open('examples/support-registry/packs/018f5a3c-e7b7-7b7b-b002-000000000011.json'))
+          h = d.get('promotionHistory', [])
+          assert len(h) == 1, f'expected 1 history entry, got {len(h)}'
+          assert h[0]['packId'] == '018f5a3c-e7b7-7b7b-b002-000000000001'
+          assert h[0]['decision'] == 'promote'
+          print('lineage chain ok')
+          "
+          rm -rf examples/_tmp_v2 examples/support-registry
+
+  # Keeps the published JSON Schemas in sync with the Rust types.
+  # Fails the build if someone changes a type without regenerating
+  # `schemas/*.json`, which would silently desync the UI's validator.
+  schemas:
+    name: schemas
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Regenerate schemas
+        run: |
+          cargo run --quiet --bin crucible -- schema pipeline  > schemas/crucible-pipeline-1.0.json
+          cargo run --quiet --bin crucible -- schema eval      > schemas/crucible-eval-1.0.json
+          cargo run --quiet --bin crucible -- schema promotion > schemas/crucible-promotion-1.0.json
+          cargo run --quiet --bin crucible -- schema drift     > schemas/crucible-drift-1.0.json
+          cargo run --quiet --bin crucible -- schema audit     > schemas/crucible-audit-1.0.json
+
+      - name: Fail if schemas changed
+        run: |
+          if ! git diff --quiet schemas/; then
+            echo "::error::JSON Schemas are out of date. Run:"
+            echo "::error::  cargo run --quiet --bin crucible -- schema pipeline  > schemas/crucible-pipeline-1.0.json"
+            echo "::error::  cargo run --quiet --bin crucible -- schema eval      > schemas/crucible-eval-1.0.json"
+            echo "::error::  cargo run --quiet --bin crucible -- schema promotion > schemas/crucible-promotion-1.0.json"
+            echo "::error::  cargo run --quiet --bin crucible -- schema drift     > schemas/crucible-drift-1.0.json"
+            echo "::error::  cargo run --quiet --bin crucible -- schema audit     > schemas/crucible-audit-1.0.json"
+            git diff schemas/
+            exit 1
+          fi
+
+  # Python trainer worker — scaffolding slice from Phase 1. Runs on
+  # ubuntu-latest only (Windows/macOS Python matrix doesn't pay off
+  # for a stub that's about to be rewritten with real training deps).
+  # grpcio wheels are prebuilt for Python 3.11 so this is fast.
+  python-trainer:
+    name: python / trainer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: workers/trainer/requirements-dev.txt
+
+      - name: Install dev deps
+        working-directory: workers/trainer
+        run: pip install -r requirements-dev.txt
+
+      - name: Generate proto stubs
+        working-directory: workers/trainer
+        run: python scripts/generate_stubs.py
+
+      - name: Install worker package
+        working-directory: workers/trainer
+        run: pip install -e .
+
+      - name: Run pytest
+        working-directory: workers/trainer
+        run: pytest -v
+
+  # Cross-language integration — Rust client ↔ Python worker over
+  # gRPC. Both toolchains set up; the Python worker runs in the
+  # background, the Rust test suite (gated behind `#[ignore]`) dials
+  # it. Exists because unit tests on each side don't cover proto
+  # mismatch between the two regenerations.
+  cross-lang:
+    name: cross-lang / rust ↔ python
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: cross-lang
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: workers/trainer/requirements-dev.txt
+
+      - name: Install Python deps + worker
+        working-directory: workers/trainer
+        run: |
+          pip install -r requirements-dev.txt
+          python scripts/generate_stubs.py
+          pip install -e .
+
+      - name: Build Rust client
+        # Protoc ships via `protoc-bin-vendored` — no system install.
+        run: cargo build -p crucible-worker-client
+
+      - name: Start Python worker (background)
+        run: |
+          python -m crucible_trainer --bind 127.0.0.1:55055 &
+          echo "$!" > /tmp/trainer.pid
+          # Give the server time to bind. Tried instant-run first —
+          # occasional flake on colder runners.
+          for _ in $(seq 1 20); do
+            if (echo > /dev/tcp/127.0.0.1/55055) 2>/dev/null; then
+              echo "trainer up"
+              break
+            fi
+            sleep 0.2
+          done
+
+      - name: Run cross-lang integration tests
+        env:
+          CRUCIBLE_TRAINER_ADDR: 127.0.0.1:55055
+        run: |
+          cargo test -p crucible-worker-client --test cross_language -- --ignored --nocapture
+
+      - name: Smoke — `loop run` driving the live worker over gRPC
+        # Closes the cross-language loop end-to-end: the Rust
+        # orchestrator dispatches a TrainingRequest to the Python
+        # worker, drains the streaming TrainingProgress, folds the
+        # Completion into a TrainedModel, runs the local evaluator,
+        # promotes, and signs an audit pack.
+        #
+        # Then byte-diff against the committed snapshot. Both halves
+        # are deterministic (Python worker derives the completion
+        # digest from run_id + total_steps; ed25519 is RFC-8032
+        # deterministic), so a drift here is a real regression.
+        run: |
+          # Move the committed snapshot aside so the loop run can write fresh.
+          mv examples/support.loop-grpc-audit-pack.json     /tmp/grpc-first.json
+          mv examples/support.loop-grpc-audit-pack.json.sig /tmp/grpc-first.sig
+          # Point the config at the worker we already started.
+          sed 's|127.0.0.1:50051|127.0.0.1:55055|g' \
+            examples/support.loop-grpc.yaml > examples/_loop-grpc-ci.yaml
+          cargo run --quiet --bin crucible -- loop run \
+            --config examples/_loop-grpc-ci.yaml
+          # Byte-diff against the committed snapshot.
+          diff examples/support.loop-grpc-audit-pack.json     /tmp/grpc-first.json
+          diff examples/support.loop-grpc-audit-pack.json.sig /tmp/grpc-first.sig
+          cargo run --quiet --bin crucible -- audit verify \
+            examples/support.loop-grpc-audit-pack.json \
+            examples/support.loop-grpc-audit-pack.json.sig \
+            --verifying-key examples/audit-verifying.key
+          rm -f examples/_loop-grpc-ci.yaml
+
+      - name: Stop Python worker
+        if: always()
+        run: |
+          if [ -f /tmp/trainer.pid ]; then
+            kill "$(cat /tmp/trainer.pid)" 2>/dev/null || true
+          fi

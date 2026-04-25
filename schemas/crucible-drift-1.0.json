@@ -1,0 +1,157 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "DriftDoc",
+  "description": "A Crucible drift document (.drift.yaml) — declared signals + thresholds",
+  "type": "object",
+  "required": [
+    "id",
+    "name",
+    "schemaVersion",
+    "signals"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "description": "Document schema version. Must equal [`crate::SCHEMA_VERSION`].",
+      "type": "string"
+    },
+    "id": {
+      "description": "Stable unique id — typically a UUID.",
+      "type": "string"
+    },
+    "name": {
+      "description": "Human-facing name.",
+      "type": "string"
+    },
+    "description": {
+      "description": "Optional long description.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "signals": {
+      "description": "Declared signals. Order is preserved for reproducible reports.",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/DriftSignal"
+      }
+    }
+  },
+  "definitions": {
+    "DriftSignal": {
+      "description": "One declared drift signal.\n\n`window` and `cooldown` are carried through as opaque duration strings (e.g. `\"7d\"`, `\"24h\"`). This crate doesn't parse them — `crucible-loop` will when streaming lands.",
+      "type": "object",
+      "oneOf": [
+        {
+          "description": "Embedding MMD with a Gaussian RBF kernel. If `bandwidth` is omitted the median heuristic is used.",
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "embeddingMmd"
+              ]
+            },
+            "bandwidth": {
+              "description": "RBF bandwidth σ — kernel is `exp(-||x-y||² / (2·σ²))`. `None` triggers the median heuristic.",
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            }
+          }
+        },
+        {
+          "description": "Population Stability Index over scalar scores. `bins` buckets of equal width are placed across the reference range.",
+          "type": "object",
+          "required": [
+            "bins",
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "evalScorePsi"
+              ]
+            },
+            "bins": {
+              "description": "Number of buckets — must be ≥ 2.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "description": "Null-rate delta. Samples are `{ nonNullCount, nullCount }` pairs; value is `current_rate − reference_rate`.",
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "nullRate"
+              ]
+            }
+          }
+        },
+        {
+          "description": "User-feedback aggregate — trip when feedback **drops** by more than `threshold` from the reference window. Samples are `{ positive, negative }` counts; value is `reference_mean − current_mean` (so threshold stays an upper bound, preserving the invariant that all signals trip when `value > threshold`). Means are `positive / (positive + negative)`.",
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "feedbackScore"
+              ]
+            }
+          }
+        }
+      ],
+      "required": [
+        "dataset",
+        "id",
+        "threshold"
+      ],
+      "properties": {
+        "id": {
+          "description": "Stable signal id. Used as the key when looking up samples in [`DriftSamples`].",
+          "type": "string"
+        },
+        "dataset": {
+          "description": "Reference dataset id — carried through for the orchestrator. Not used by [`evaluate`]; the caller supplies the actual samples via [`DriftSamples`].",
+          "type": "string"
+        },
+        "threshold": {
+          "description": "Trip threshold. Signal values strictly greater than this are counted as tripped.",
+          "type": "number",
+          "format": "double"
+        },
+        "window": {
+          "description": "Rolling window, opaque string (e.g. `\"7d\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cooldown": {
+          "description": "Minimum gap between two consecutive fires, opaque string.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}

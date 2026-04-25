@@ -1,0 +1,15 @@
+{
+  "packId": "018f5a3c-e7b7-7b7b-a003-000000000000",
+  "createdAt": "2026-04-24T12:00:00Z",
+  "modelRef": {
+    "name": "Support triage classifier",
+    "base": "meta-llama/Llama-3.1-8B-Instruct",
+    "version": "v17",
+    "format": "safetensors",
+    "adapter": "lora-r16-a32"
+  },
+  "evalSetRef": {
+    "id": "018f5a3c-e7b7-7b7b-a001-000000000000",
+    "version": "7"
+  }
+}

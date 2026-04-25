@@ -1,0 +1,170 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "PromotionRule",
+  "description": "A Crucible promotion rule document (.model.yaml)",
+  "type": "object",
+  "required": [
+    "minEvalSize",
+    "onLose",
+    "onWin",
+    "schemaVersion"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "description": "Document schema version. Must equal [`crate::SCHEMA_VERSION`].",
+      "type": "string"
+    },
+    "mustBeatOn": {
+      "description": "Metrics the challenger must beat the champion on. ALL entries must pass for the rule to promote.",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/MustBeat"
+      }
+    },
+    "mustNotRegressOn": {
+      "description": "Metrics the challenger must not regress on. Guardrails — ALL entries must pass. A single failure here rejects regardless of must-beat outcomes.",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/MustNotRegress"
+      }
+    },
+    "minEvalSize": {
+      "description": "Minimum paired-golden count required before the decision is considered trustworthy. Below this we return NeedsReview.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0.0
+    },
+    "onWin": {
+      "description": "Action directive for the orchestrator on a Promote decision. Not read by [`decide`]; carried through for downstream routing.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/Action"
+        }
+      ]
+    },
+    "onLose": {
+      "description": "Action directive for the orchestrator on a Reject decision. Not read by [`decide`]; carried through for downstream routing.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/Action"
+        }
+      ]
+    }
+  },
+  "definitions": {
+    "MustBeat": {
+      "description": "One must-beat check: challenger beats champion by at least `delta`, with CI lower bound at `confidence`.",
+      "type": "object",
+      "required": [
+        "confidence",
+        "delta",
+        "metric"
+      ],
+      "properties": {
+        "metric": {
+          "description": "Metric id — must exist in the eval set paired with this rule.",
+          "type": "string"
+        },
+        "delta": {
+          "description": "Required improvement, in the metric's own units.",
+          "type": "number",
+          "format": "double"
+        },
+        "confidence": {
+          "description": "Two-sided CI level for the paired bootstrap, e.g. `0.95`.",
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "MustNotRegress": {
+      "description": "One must-not-regress check: mean drop must not exceed `tolerance`.",
+      "type": "object",
+      "required": [
+        "metric",
+        "tolerance"
+      ],
+      "properties": {
+        "metric": {
+          "description": "Metric id — must exist in the eval set paired with this rule.",
+          "type": "string"
+        },
+        "tolerance": {
+          "description": "Maximum allowed regression, in the metric's own units.",
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "Action": {
+      "description": "Orchestrator-facing side-effect directive. The evaluator doesn't act on these; it returns a decision and lets the caller route.",
+      "oneOf": [
+        {
+          "description": "Swap the challenger in as the new champion (blue/green alias).",
+          "type": "object",
+          "required": [
+            "action"
+          ],
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "promote"
+              ]
+            }
+          }
+        },
+        {
+          "description": "Drop the challenger without further action.",
+          "type": "object",
+          "required": [
+            "action"
+          ],
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "reject"
+              ]
+            }
+          }
+        },
+        {
+          "description": "Park the decision for a human approver to resolve.",
+          "type": "object",
+          "required": [
+            "action"
+          ],
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "queueForReview"
+              ]
+            }
+          }
+        },
+        {
+          "description": "Emit a notification on the named channel.",
+          "type": "object",
+          "required": [
+            "action",
+            "channel"
+          ],
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "notify"
+              ]
+            },
+            "channel": {
+              "description": "Channel id (Slack channel, email alias, etc.).",
+              "type": "string"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

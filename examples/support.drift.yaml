@@ -1,0 +1,48 @@
+# Sample drift document — the `.drift.yaml` shape.
+#
+# Declares the three signals the Phase-4 drift engine runs for the
+# support-triage pipeline: an embedding MMD over ticket bodies, a PSI
+# over per-golden eval scores, and a null-rate delta over the ticket
+# source. Thresholds are the orchestrator's trip lines — `drift-check`
+# flags a signal as TRIP when `value > threshold`.
+#
+# The shipped reference+current fixtures are designed to return a
+# clean "ok" report. To demo a trip, flip one of the current-JSON
+# entries (e.g. translate the embedding vectors by a large offset, or
+# push all scalars above the reference range).
+#
+# Run:
+#   cargo run --bin crucible -- drift-check \
+#     examples/support.drift.yaml \
+#     examples/support.drift-reference.json \
+#     examples/support.drift-current.json
+
+schemaVersion: "1.0"
+id: 018f5a3c-e7b7-7b7b-a002-000000000000
+name: Support triage drift signals
+description: |
+  Monitors the support-triage pipeline (examples/support.crucible.yaml).
+  MMD on the 4-d mock embedding space, PSI on eval-score distributions,
+  null-rate on the ticket source.
+
+signals:
+  - id: ticket_embedding_mmd
+    kind: embeddingMmd
+    dataset: tickets.prod
+    threshold: 0.05
+    window: 7d
+    cooldown: 24h
+
+  - id: eval_score_psi
+    kind: evalScorePsi
+    bins: 5                # keep bins modest — PSI is noisy when
+                           # sample size ≪ bins × 30 (rule-of-thumb)
+    dataset: support.eval.v7
+    threshold: 0.25
+    window: 14d
+
+  - id: ticket_null_rate
+    kind: nullRate
+    dataset: tickets.prod
+    threshold: 0.02
+    window: 7d

@@ -1,0 +1,322 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "EvalSet",
+  "description": "A Crucible eval set document (.eval.yaml)",
+  "type": "object",
+  "required": [
+    "goldens",
+    "id",
+    "name",
+    "schemaVersion"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "description": "Document schema version. Must equal [`crate::SCHEMA_VERSION`].",
+      "type": "string"
+    },
+    "id": {
+      "description": "Stable unique id — typically a UUID.",
+      "type": "string"
+    },
+    "name": {
+      "description": "Human-facing name.",
+      "type": "string"
+    },
+    "description": {
+      "description": "Optional description.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "metrics": {
+      "description": "Metric catalog keyed by metric id. Goldens reference these by id in their `metrics` field.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/definitions/Metric"
+      }
+    },
+    "goldens": {
+      "description": "Test cases. Order matters only for display; promotion logic aggregates over the whole set.",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Golden"
+      }
+    }
+  },
+  "definitions": {
+    "Metric": {
+      "description": "A named metric — a scoring function plus the arguments it needs.\n\nMetric *execution* lives in the eval worker; this type is just the declaration of what to run. New metric kinds get new enum variants; serde's `kind` tag keeps YAML authoring readable.",
+      "oneOf": [
+        {
+          "description": "Exact string equality on a given field of `expected` / candidate output. Case-sensitive unless `caseInsensitive` is set.",
+          "type": "object",
+          "required": [
+            "kind",
+            "on"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "exactMatch"
+              ]
+            },
+            "on": {
+              "description": "Field on the expected/candidate payload to compare.",
+              "type": "string"
+            },
+            "case_insensitive": {
+              "description": "Case-folding before compare. Defaults to `false`.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          }
+        },
+        {
+          "description": "Candidate's value for `on` must be one of the elements listed under `on` in the expected payload.",
+          "type": "object",
+          "required": [
+            "kind",
+            "on"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "setMembership"
+              ]
+            },
+            "on": {
+              "description": "Field to pull both candidate and expected-set from.",
+              "type": "string"
+            }
+          }
+        },
+        {
+          "description": "Candidate's value for `on` must match the regex.",
+          "type": "object",
+          "required": [
+            "kind",
+            "on",
+            "pattern"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "regex"
+              ]
+            },
+            "on": {
+              "description": "Field to pull candidate value from.",
+              "type": "string"
+            },
+            "pattern": {
+              "description": "Regex (Rust `regex` crate syntax).",
+              "type": "string"
+            }
+          }
+        },
+        {
+          "description": "Cosine similarity between candidate and expected embeddings must be above `threshold`. Embedding model configured at the operator level.",
+          "type": "object",
+          "required": [
+            "kind",
+            "on",
+            "threshold"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "embeddingSimilarity"
+              ]
+            },
+            "on": {
+              "description": "Field to pull text to embed from (on both sides).",
+              "type": "string"
+            },
+            "threshold": {
+              "description": "Similarity floor in [0, 1].",
+              "type": "number",
+              "format": "double"
+            }
+          }
+        },
+        {
+          "description": "Run an LLM-as-judge with the rubric and return a pass/fail or graded score. Rubric can be a path to a Markdown file or inline text.",
+          "type": "object",
+          "required": [
+            "kind",
+            "rubric"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "llmJudge"
+              ]
+            },
+            "rubric": {
+              "description": "Rubric reference (file path or inline markdown).",
+              "type": "string"
+            },
+            "scale": {
+              "description": "Output scale — e.g. `\"1-5\"`, `\"pass-fail\"`. Free-form; the judge worker parses it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "threshold": {
+              "description": "Minimum acceptable score (inclusive). Optional; defaults to \"non-zero\".",
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            }
+          }
+        },
+        {
+          "description": "ROUGE-N or ROUGE-L over text outputs. Variant selected by `variant` (e.g. `\"rouge-1\"`, `\"rouge-2\"`, `\"rouge-l\"`). `on` selects a string field on expected/candidate; when `None` the value at the root must be a JSON string.",
+          "type": "object",
+          "required": [
+            "kind",
+            "threshold",
+            "variant"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "rouge"
+              ]
+            },
+            "variant": {
+              "description": "Which ROUGE variant to compute.",
+              "type": "string"
+            },
+            "on": {
+              "description": "Field to pull text from. `None` = the value at root.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "threshold": {
+              "description": "Minimum acceptable score.",
+              "type": "number",
+              "format": "double"
+            }
+          }
+        },
+        {
+          "description": "BLEU-4 over text outputs (sentence-level — single candidate/reference pair). `on` selects a string field; `None` = the value at root.",
+          "type": "object",
+          "required": [
+            "kind",
+            "threshold"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "bleu"
+              ]
+            },
+            "on": {
+              "description": "Field to pull text from. `None` = the value at root.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "threshold": {
+              "description": "Minimum acceptable score.",
+              "type": "number",
+              "format": "double"
+            }
+          }
+        },
+        {
+          "description": "BERTScore on text outputs (needs a scoring model configured at the operator level).",
+          "type": "object",
+          "required": [
+            "kind",
+            "threshold"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "bertScore"
+              ]
+            },
+            "threshold": {
+              "description": "Minimum acceptable F1.",
+              "type": "number",
+              "format": "double"
+            }
+          }
+        },
+        {
+          "description": "A tool-call assertion — the candidate's tool-call sequence must match the expected sequence by name (optionally by args).",
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "toolCallMatch"
+              ]
+            },
+            "match_args": {
+              "description": "When `true`, argument equality is also required.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "Golden": {
+      "description": "One test case in an eval set.\n\n`input` and `expected` are intentionally typed as `serde_json::Value` so goldens can carry either plain text (LLM prompts) or structured payloads (tool-call fixtures, multi-field expected outputs) without the type system forcing a single shape prematurely.",
+      "type": "object",
+      "required": [
+        "expected",
+        "id",
+        "input"
+      ],
+      "properties": {
+        "id": {
+          "description": "Stable id unique within the eval set.",
+          "type": "string"
+        },
+        "input": {
+          "description": "Input that will be fed to the model at eval time."
+        },
+        "expected": {
+          "description": "Expected output / reference answer / structured assertion. Shape depends on which metrics apply."
+        },
+        "metrics": {
+          "description": "Metric ids (keys in `EvalSet::metrics`) this golden is scored against. Empty means \"score against every metric in the set\".",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "metadata": {
+          "description": "Optional free-form metadata — source record id, capture date, annotator, etc. Carried through to eval reports."
+        }
+      }
+    }
+  }
+}

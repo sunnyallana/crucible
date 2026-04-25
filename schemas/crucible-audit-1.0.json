@@ -1,0 +1,701 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AuditPack",
+  "description": "A Crucible audit pack — signed bundle emitted on every promotion",
+  "type": "object",
+  "required": [
+    "createdAt",
+    "evalSetRef",
+    "modelRef",
+    "packId",
+    "promotionDecision",
+    "schemaVersion"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "description": "Document schema version. Must equal [`crate::SCHEMA_VERSION`].",
+      "type": "string"
+    },
+    "packId": {
+      "description": "Stable pack id. Typically a UUIDv7 minted at emit time by the caller — NOT derived from the content so two different emits of the same logical event are still distinguishable in the registry. (The content digest handles content equality.)",
+      "type": "string"
+    },
+    "createdAt": {
+      "description": "Caller-supplied wall-clock time the pack was emitted, as an ISO-8601 / RFC-3339 string. Captured exactly as provided — no parsing, no normalization, no default.",
+      "type": "string"
+    },
+    "modelRef": {
+      "description": "Pointer to the model this pack certifies. Weights aren't in the pack; a registry-resolvable ref is.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/ModelRef"
+        }
+      ]
+    },
+    "evalSetRef": {
+      "description": "Pointer to the eval set the decision ran against.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/EvalSetRef"
+        }
+      ]
+    },
+    "promotionDecision": {
+      "description": "The full promotion decision — variant (Promote / Reject / NeedsReview) plus per-check Reason records. Lifted verbatim from `crucible-core::promotion::decide`.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/PromotionDecision"
+        }
+      ]
+    },
+    "driftTrigger": {
+      "description": "Optional drift report if the run was drift-triggered. Absent for cron / manual runs; present for `Trigger::DriftSignal`.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/DriftReport"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "dataProvenance": {
+      "description": "Article 11 Annex IV — *data and data governance*. Which datasets fed training, with content digests, redaction info, consent basis, and capture timestamps. Optional today because there's no dataset registry to source it from automatically; populated by the orchestrator when one lands.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/DataProvenance"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "trainingConfig": {
+      "description": "Article 11 Annex IV — *training process*. The deterministic record of \"what was trained, how\" — base model, adapter, hyperparameters, deterministic seed, total steps actually executed, content digest of the produced weights. Populated by the orchestrator from `TrainingRequest` + `Completion`.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/TrainingConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "promotionHistory": {
+      "description": "Article 11 Annex IV / SR 11-7 — *change history*. Newest-last list of prior promotion records in this lineage so the auditor can walk the chain without a registry round-trip. Each entry has a parent_pack_id pointing further backward.",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/PromotionRecord"
+      }
+    },
+    "revertInstructions": {
+      "description": "Operator-facing rollback recipe — what to do if this promotion has to be undone. Carried in the pack so an auditor reading it months later can verify the rollback path existed at the time of promotion (and was not reconstructed post-hoc).",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/RevertInstructions"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "extensions": {
+      "description": "Free-form extension bag for one-off content that doesn't justify a typed slot yet. Empty by default. New, well-known content keys should graduate to a typed field via a schema version bump rather than living here forever.",
+      "type": "object",
+      "additionalProperties": true
+    }
+  },
+  "definitions": {
+    "ModelRef": {
+      "description": "Model pointer inside an audit pack.",
+      "type": "object",
+      "required": [
+        "base",
+        "format",
+        "name",
+        "version"
+      ],
+      "properties": {
+        "name": {
+          "description": "Human-facing name.",
+          "type": "string"
+        },
+        "base": {
+          "description": "Base model id (e.g. `\"meta-llama/Llama-3.1-8B-Instruct\"`).",
+          "type": "string"
+        },
+        "version": {
+          "description": "Version / lineage identifier.",
+          "type": "string"
+        },
+        "format": {
+          "description": "Weight format — matches `PLAN.md` §8 ModelRef format set.",
+          "type": "string"
+        },
+        "adapter": {
+          "description": "Optional adapter ref (LoRA / QLoRA / full-finetune identifier).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "EvalSetRef": {
+      "description": "Eval-set pointer inside an audit pack.",
+      "type": "object",
+      "required": [
+        "id",
+        "version"
+      ],
+      "properties": {
+        "id": {
+          "description": "Eval-set id.",
+          "type": "string"
+        },
+        "version": {
+          "description": "Eval-set version. Promotions resolve against a single version.",
+          "type": "string"
+        }
+      }
+    },
+    "PromotionDecision": {
+      "description": "The outcome of evaluating a rule against two score matrices.",
+      "oneOf": [
+        {
+          "description": "All checks passed with sufficient evidence. Orchestrator follows `rule.on_win`.",
+          "type": "object",
+          "required": [
+            "decision",
+            "reasons"
+          ],
+          "properties": {
+            "decision": {
+              "type": "string",
+              "enum": [
+                "promote"
+              ]
+            },
+            "reasons": {
+              "description": "Line-items for every check run. Passes included.",
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/Reason"
+              }
+            }
+          }
+        },
+        {
+          "description": "At least one check failed with sufficient evidence. Orchestrator follows `rule.on_lose`. Safety-critical: takes precedence over insufficient-data states below.",
+          "type": "object",
+          "required": [
+            "decision",
+            "reasons"
+          ],
+          "properties": {
+            "decision": {
+              "type": "string",
+              "enum": [
+                "reject"
+              ]
+            },
+            "reasons": {
+              "description": "Line-items for every check run. Passes included.",
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/Reason"
+              }
+            }
+          }
+        },
+        {
+          "description": "One or more checks couldn't be decided (too few paired goldens, below `min_eval_size`). Orchestrator queues for a human approver regardless of `on_win` / `on_lose`.",
+          "type": "object",
+          "required": [
+            "decision",
+            "reasons"
+          ],
+          "properties": {
+            "decision": {
+              "type": "string",
+              "enum": [
+                "needsReview"
+              ]
+            },
+            "reasons": {
+              "description": "Line-items for every check run. Passes included.",
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/Reason"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Reason": {
+      "description": "One line-item in the decision trail.",
+      "type": "object",
+      "required": [
+        "check",
+        "detail",
+        "outcome"
+      ],
+      "properties": {
+        "metric": {
+          "description": "Metric id the check targeted, or `None` for rule-level checks (currently just `MinEvalSize`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "check": {
+          "description": "Which check emitted this reason.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/CheckKind"
+            }
+          ]
+        },
+        "outcome": {
+          "description": "Pass / fail / insufficient data.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/CheckOutcome"
+            }
+          ]
+        },
+        "detail": {
+          "description": "Pre-formatted sentence for the audit pack and CLI output. Contains the actual numeric values so a reader doesn't need to re-run the bootstrap to see what happened.",
+          "type": "string"
+        }
+      }
+    },
+    "CheckKind": {
+      "description": "Kinds of checks the evaluator runs. Values here mirror the rule fields that triggered the check, so the audit pack can reconstruct what the rule said without reading two documents.",
+      "oneOf": [
+        {
+          "description": "Must-beat check on a single metric.",
+          "type": "object",
+          "required": [
+            "confidence",
+            "delta",
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "mustBeat"
+              ]
+            },
+            "delta": {
+              "description": "Required improvement.",
+              "type": "number",
+              "format": "double"
+            },
+            "confidence": {
+              "description": "CI level.",
+              "type": "number",
+              "format": "double"
+            }
+          }
+        },
+        {
+          "description": "Must-not-regress check on a single metric.",
+          "type": "object",
+          "required": [
+            "kind",
+            "tolerance"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "mustNotRegress"
+              ]
+            },
+            "tolerance": {
+              "description": "Regression tolerance.",
+              "type": "number",
+              "format": "double"
+            }
+          }
+        },
+        {
+          "description": "Rule-level: paired eval size vs required floor.",
+          "type": "object",
+          "required": [
+            "kind",
+            "required"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "minEvalSize"
+              ]
+            },
+            "required": {
+              "description": "Required minimum.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0.0
+            }
+          }
+        }
+      ]
+    },
+    "CheckOutcome": {
+      "description": "Per-check outcome. Insufficient is a soft-fail — decide() promotes it to NeedsReview unless a hard Failed is also present.",
+      "oneOf": [
+        {
+          "description": "Check passed.",
+          "type": "string",
+          "enum": [
+            "passed"
+          ]
+        },
+        {
+          "description": "Check failed with evidence.",
+          "type": "string",
+          "enum": [
+            "failed"
+          ]
+        },
+        {
+          "description": "Not enough data to decide this check.",
+          "type": "string",
+          "enum": [
+            "insufficient"
+          ]
+        }
+      ]
+    },
+    "DriftReport": {
+      "description": "A full evaluation of a [`DriftDoc`] against a pair of sample sets.",
+      "type": "object",
+      "required": [
+        "insufficient",
+        "scores",
+        "tripped"
+      ],
+      "properties": {
+        "scores": {
+          "description": "Per-signal scores, in `DriftDoc::signals` order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/DriftScore"
+          }
+        },
+        "tripped": {
+          "description": "`true` if any signal tripped.",
+          "type": "boolean"
+        },
+        "insufficient": {
+          "description": "`true` if any signal couldn't be computed and no hard trip dominated. Hard trips win the overall decision because evidence of drift beats absence of evidence elsewhere, same fold as the promotion evaluator's Reject-over-NeedsReview.",
+          "type": "boolean"
+        }
+      }
+    },
+    "DriftScore": {
+      "description": "One signal's evaluation. Structured (not a flat string) so the audit-pack generator and the CLI render it without re-parsing.",
+      "type": "object",
+      "required": [
+        "detail",
+        "kindLabel",
+        "outcome",
+        "signalId",
+        "threshold"
+      ],
+      "properties": {
+        "signalId": {
+          "description": "Signal id from the DriftDoc.",
+          "type": "string"
+        },
+        "kindLabel": {
+          "description": "Short human label of the kind (e.g. `\"embeddingMmd\"`).",
+          "type": "string"
+        },
+        "value": {
+          "description": "Computed value, or `None` when inputs were insufficient.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "threshold": {
+          "description": "Threshold carried through from the DriftSignal.",
+          "type": "number",
+          "format": "double"
+        },
+        "outcome": {
+          "description": "Outcome of the check.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/TripOutcome"
+            }
+          ]
+        },
+        "detail": {
+          "description": "Pre-formatted sentence for CLI output and audit packs.",
+          "type": "string"
+        }
+      }
+    },
+    "TripOutcome": {
+      "description": "Per-signal outcome.",
+      "oneOf": [
+        {
+          "description": "Signal computed, value ≤ threshold.",
+          "type": "string",
+          "enum": [
+            "ok"
+          ]
+        },
+        {
+          "description": "Signal computed, value > threshold.",
+          "type": "string",
+          "enum": [
+            "tripped"
+          ]
+        },
+        {
+          "description": "Signal couldn't be computed (missing samples, wrong kind, math precondition failure).",
+          "type": "string",
+          "enum": [
+            "insufficient"
+          ]
+        }
+      ]
+    },
+    "DataProvenance": {
+      "description": "Data-and-governance section. One entry per dataset that contributed to training.",
+      "type": "object",
+      "required": [
+        "datasets"
+      ],
+      "properties": {
+        "datasets": {
+          "description": "Datasets used. Order is preserved for reproducible packs.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/DatasetRef"
+          }
+        }
+      }
+    },
+    "DatasetRef": {
+      "description": "One dataset reference inside [`DataProvenance`].",
+      "type": "object",
+      "required": [
+        "capturedAt",
+        "contentDigest",
+        "id",
+        "sampleCount",
+        "version"
+      ],
+      "properties": {
+        "id": {
+          "description": "Stable id — `\"tickets.prod\"`, `\"hr.bench.v3\"`, etc.",
+          "type": "string"
+        },
+        "version": {
+          "description": "Version pin at training time (commit, snapshot id, semver).",
+          "type": "string"
+        },
+        "contentDigest": {
+          "description": "Content digest of the dataset bytes, `sha256:<hex>` form. Two trainings of \"the same dataset\" with different digests produce different audit packs — an auditable property.",
+          "type": "string"
+        },
+        "sampleCount": {
+          "description": "Records actually used (after sampling / filtering). Comparing to row counts in the source dataset surfaces silent drops.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "redactedFields": {
+          "description": "PII / sensitive fields stripped before training. Lifted verbatim from the connector configuration (e.g. `redactPII: true` on `source.servicenow` in the pipeline document).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "consentBasis": {
+          "description": "Legal/consent basis the auditor will check. Free-form string because the right phrasing varies by jurisdiction (`\"GDPR Article 6(1)(f) — legitimate interest\"`, `\"HIPAA covered entity, treatment use\"`, etc.).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "capturedAt": {
+          "description": "ISO-8601 capture timestamp — when this snapshot of the dataset was pulled. Caller-supplied for byte-reproducibility.",
+          "type": "string"
+        }
+      }
+    },
+    "TrainingConfig": {
+      "description": "Training-process section. Mirrors what was supplied to (and returned by) the trainer worker — the orchestrator collapses `TrainingRequest` + `Completion` into this one struct.",
+      "type": "object",
+      "required": [
+        "adapter",
+        "baseModel",
+        "batchSize",
+        "epochs",
+        "modelDigest",
+        "modelUri",
+        "runId",
+        "seedMaterial",
+        "totalSteps"
+      ],
+      "properties": {
+        "runId": {
+          "description": "Run id the orchestrator assigned at dispatch.",
+          "type": "string"
+        },
+        "baseModel": {
+          "description": "Base model the trainer started from (resolved name).",
+          "type": "string"
+        },
+        "adapter": {
+          "description": "Adapter family + hyperparameters.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/AdapterSpec"
+            }
+          ]
+        },
+        "epochs": {
+          "description": "Number of training epochs requested.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "batchSize": {
+          "description": "Per-step batch size requested.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "seedMaterial": {
+          "description": "Determinism seed — the same string passed in `seed_material` of `TrainingRequest`. Two runs with this seed produce byte-identical weights.",
+          "type": "string"
+        },
+        "totalSteps": {
+          "description": "Total steps actually executed (from the `Completion` event).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "modelDigest": {
+          "description": "Content digest of the produced weights (`sha256:<hex>`).",
+          "type": "string"
+        },
+        "modelUri": {
+          "description": "Object-store URI where the weights were registered.",
+          "type": "string"
+        }
+      }
+    },
+    "AdapterSpec": {
+      "description": "LoRA / QLoRA / full-finetune adapter specification, as the trainer worker's `AdapterConfig` carried it.",
+      "type": "object",
+      "required": [
+        "alpha",
+        "kind",
+        "r"
+      ],
+      "properties": {
+        "kind": {
+          "description": "`\"lora\" | \"qlora\" | \"full\"`.",
+          "type": "string"
+        },
+        "r": {
+          "description": "LoRA / QLoRA rank.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "alpha": {
+          "description": "LoRA / QLoRA alpha scaling factor.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "PromotionRecord": {
+      "description": "One entry in the change history. Each entry pins what was promoted (model digest, when known), when (`created_at`), and what came before (`parent_pack_id`).",
+      "type": "object",
+      "required": [
+        "createdAt",
+        "decision",
+        "packId"
+      ],
+      "properties": {
+        "packId": {
+          "description": "Pack id of the prior promotion event.",
+          "type": "string"
+        },
+        "createdAt": {
+          "description": "ISO-8601 timestamp of the prior event.",
+          "type": "string"
+        },
+        "decision": {
+          "description": "`\"promote\" | \"reject\" | \"needsReview\"`.",
+          "type": "string"
+        },
+        "modelDigest": {
+          "description": "Content digest of the model under that promotion. `None` when the predecessor pack didn't carry a `training_config` — an honest \"we don't know\" rather than fake-defaulting. When `Some`, must be `sha256:`-prefixed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parentPackId": {
+          "description": "Parent pack id — the promotion this one replaced. `None` only at the chain root.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "RevertInstructions": {
+      "description": "Operator runbook for undoing this promotion. Carried in the pack rather than the registry so the auditor can verify the runbook existed at promotion time, not reconstructed after.",
+      "type": "object",
+      "required": [
+        "aliasSwapCommand",
+        "previousChampionDigest",
+        "previousChampionModelUri",
+        "previousChampionPackId"
+      ],
+      "properties": {
+        "previousChampionPackId": {
+          "description": "Pack id to roll back to.",
+          "type": "string"
+        },
+        "previousChampionModelUri": {
+          "description": "Object-store URI of the previous champion's weights.",
+          "type": "string"
+        },
+        "previousChampionDigest": {
+          "description": "Content digest of those weights.",
+          "type": "string"
+        },
+        "aliasSwapCommand": {
+          "description": "Concrete shell command (or registry call) to execute the alias swap. Free-form because the shape varies by deploy target — Kubernetes Service patch, Bentoml alias swap, `crucible registry alias-swap …`, etc.",
+          "type": "string"
+        },
+        "notes": {
+          "description": "Optional human-facing notes (TTL, rollback validation steps, who to notify).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}

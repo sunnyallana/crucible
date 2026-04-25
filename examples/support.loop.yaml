@@ -1,0 +1,63 @@
+# Sample loop config — drives the full closed-loop pipeline end-to-end
+# from a single `crucible loop run --config <this>` invocation.
+#
+# The demo uses a **scheduled** trigger (drift skipped) paired with the
+# FixedTrainer + FixedEvaluator drivers, so the pipeline runs to a
+# signed audit pack without needing a GPU or a live Python worker.
+# Real training and real eval drivers slot in under the same
+# `trainer.kind` / `evaluator.kind` switch as new variants.
+#
+# All paths below are resolved relative to this YAML file's parent —
+# moving the example directory elsewhere keeps working.
+#
+# Run:
+#   cargo run --bin crucible -- loop run --config examples/support.loop.yaml
+#   cargo run --bin crucible -- audit verify \
+#     examples/support.loop-audit-pack.json \
+#     examples/support.loop-audit-pack.json.sig \
+#     --verifying-key examples/audit-verifying.key
+
+schemaVersion: "1.0"
+
+runId: 018f5a3c-e7b7-7b7b-b000-000000000000
+packId: 018f5a3c-e7b7-7b7b-b000-000000000001
+createdAt: "2026-04-24T13:00:00Z"
+
+modelRef:
+  name: Support triage classifier
+  base: meta-llama/Llama-3.1-8B-Instruct
+  version: v17
+  format: safetensors
+  adapter: lora-r16-a32
+
+evalSetRef:
+  id: 018f5a3c-e7b7-7b7b-a001-000000000000
+  version: "7"
+
+# Cron-style scheduled trigger. Swap for a drift trigger to exercise
+# the drift-check phase:
+#
+#   trigger:
+#     kind: drift
+#     doc: ./support.drift.yaml
+#     reference: ./support.drift-reference.json
+#     current: ./support.drift-current.json
+trigger:
+  kind: scheduled
+
+promotionRule: ./support.model.yaml
+championScores: ./support.champion-scores.json
+
+trainer:
+  kind: fixed
+  modelUri: "memory://dry-run/support-triage/final.safetensors"
+  digest: "sha256:dry-run-support-triage-v17"
+  totalSteps: 5
+
+evaluator:
+  kind: fixed
+  scores: ./support.challenger-scores.json
+
+signingKey: ./audit-signing.key
+
+out: ./support.loop-audit-pack.json

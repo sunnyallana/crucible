@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crucible-trainer"
+version = "0.1.0"
+description = "Crucible training worker — Python process fronting PyTorch / HuggingFace behind a gRPC boundary."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT OR Apache-2.0" }
+authors = [{ name = "Crucible contributors" }]
+
+# Runtime deps — deliberately tight. Real training deps (torch,
+# transformers, peft, accelerate, trl, deepspeed, vllm) land when
+# GPU-backed workers ship in a follow-up slice. The CPU-dry-run
+# worker shipped today needs only the gRPC stack.
+dependencies = [
+    "grpcio>=1.60",
+    "protobuf>=4.25",
+]
+
+[project.optional-dependencies]
+dev = [
+    "grpcio-tools>=1.60",  # protoc for Python — generates stubs
+    "pytest>=8",
+]
+
+[project.scripts]
+# Entry point for `python -m crucible_trainer` is __main__.py;
+# this exposes a console script too for ergonomics.
+crucible-trainer = "crucible_trainer.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

@@ -1,0 +1,7 @@
+{
+  "g001": { "category": "Hardware",       "urgency": "high" },
+  "g002": { "category": "Network",        "urgency": "high" },
+  "g003": { "category": "Access",         "urgency": "low" },
+  "g004": { "category": "Infrastructure", "urgency": "critical" },
+  "g005": { "category": "Access",         "urgency": "medium" }
+}

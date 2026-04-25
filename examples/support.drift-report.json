@@ -1,0 +1,30 @@
+{
+  "scores": [
+    {
+      "signalId": "ticket_embedding_mmd",
+      "kindLabel": "embeddingMmd",
+      "value": 0.0,
+      "threshold": 0.05,
+      "outcome": "ok",
+      "detail": "ticket_embedding_mmd (embeddingMmd): value 0.0000 ≤ threshold 0.0500"
+    },
+    {
+      "signalId": "eval_score_psi",
+      "kindLabel": "evalScorePsi",
+      "value": 0.0,
+      "threshold": 0.25,
+      "outcome": "ok",
+      "detail": "eval_score_psi (evalScorePsi): value 0.0000 ≤ threshold 0.2500"
+    },
+    {
+      "signalId": "ticket_null_rate",
+      "kindLabel": "nullRate",
+      "value": 0.01,
+      "threshold": 0.02,
+      "outcome": "ok",
+      "detail": "ticket_null_rate (nullRate): value 0.0100 ≤ threshold 0.0200"
+    }
+  ],
+  "tripped": false,
+  "insufficient": false
+}

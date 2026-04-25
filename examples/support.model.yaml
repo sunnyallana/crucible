@@ -1,0 +1,37 @@
+# Sample promotion rule — the `.model.yaml` shape.
+#
+# The rule declares the thresholds a challenger has to clear before
+# Crucible swaps it in as the new champion. PLAN.md §9 makes the
+# shape normative; this file is the concrete pairing for
+# examples/support.crucible.yaml + examples/support.eval.yaml.
+#
+# Metric ids here must exist in the eval set. `minEvalSize` is small
+# here so the shipped sample fixtures (20 paired goldens) exercise
+# a Promote path end-to-end — production rules set it to 500+ (see
+# PLAN.md §9 example).
+#
+# Run:
+#   cargo run --bin crucible -- promote-check \
+#     examples/support.model.yaml \
+#     examples/support.champion-scores.json \
+#     examples/support.challenger-scores.json
+
+schemaVersion: "1.0"
+
+mustBeatOn:
+  - metric: categoryExactMatch
+    delta: 0.01        # challenger must be ≥ 1 pp better
+    confidence: 0.95   # lower bound of 95% paired-bootstrap CI ≥ delta
+
+mustNotRegressOn:
+  - metric: helpfulness
+    tolerance: 0.2     # mean drop > 0.2 on the 1–5 scale blocks promotion
+
+minEvalSize: 20        # demo-scale; raise to 500+ in production
+
+onWin:
+  action: promote
+
+onLose:
+  action: notify
+  channel: support-ml-owners
