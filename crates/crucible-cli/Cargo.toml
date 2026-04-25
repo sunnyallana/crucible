@@ -18,8 +18,15 @@ crucible-evaluator = { path = "../crucible-evaluator" }
 crucible-loop = { path = "../crucible-loop" }
 crucible-registry = { path = "../crucible-registry" }
 crucible-worker-client = { path = "../crucible-worker-client" }
+keyring = { workspace = true }
+metrics-exporter-prometheus = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 tokio = { workspace = true }
+
+[dev-dependencies]
+# rcgen drives the `examples/gen_test_certs.rs` helper — minted once
+# and committed under examples/tls/. Not pulled into release builds.
+rcgen = { workspace = true }

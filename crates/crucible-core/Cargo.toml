@@ -8,6 +8,8 @@ description = "Core domain types for Crucible. Pure types, no I/O, no async."
 
 [dependencies]
 ed25519-dalek = { workspace = true }
+metrics = { workspace = true }
+rand_core = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

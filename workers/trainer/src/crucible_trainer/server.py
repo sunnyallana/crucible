@@ -151,16 +151,60 @@ def _dry_run_digest(run_id: str, total_steps: int) -> str:
     return "sha256:" + hashlib.sha256(payload).hexdigest()
 
 
-def serve(bind_address: str = "127.0.0.1:50051") -> grpc.Server:
+@dataclass(frozen=True)
+class TlsConfig:
+    """Server-side mTLS material.
+
+    Paths are read at ``serve()`` call time, not stored. ``client_ca``
+    presence implies mutual TLS (``require_client_auth=True``); when
+    omitted, the server runs in server-only TLS mode and any client
+    can connect without presenting a cert.
+    """
+
+    server_cert: str
+    server_key: str
+    client_ca: str | None = None
+
+
+def serve(
+    bind_address: str = "127.0.0.1:50051",
+    tls: TlsConfig | None = None,
+) -> grpc.Server:
     """Create and start a gRPC server bound to ``bind_address``.
 
     Returns the running ``grpc.Server`` so callers can ``stop()`` it.
     Uses a thread-pool executor — the scripted backend is blocking and
     streaming, so threads are simpler than asyncio here.
+
+    When ``tls`` is supplied the server binds with TLS credentials.
+    A non-``None`` ``tls.client_ca`` enables mutual TLS — clients
+    must present a cert signed by that CA. ``None`` falls back to a
+    plain ``add_insecure_port`` call (development default).
     """
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
     pb_grpc.add_TrainerServicer_to_server(TrainerServicer(), server)
-    server.add_insecure_port(bind_address)
+    if tls is None:
+        server.add_insecure_port(bind_address)
+    else:
+        with open(tls.server_cert, "rb") as f:
+            cert_pem = f.read()
+        with open(tls.server_key, "rb") as f:
+            key_pem = f.read()
+        client_ca_pem: bytes | None = None
+        if tls.client_ca is not None:
+            with open(tls.client_ca, "rb") as f:
+                client_ca_pem = f.read()
+        creds = grpc.ssl_server_credentials(
+            [(key_pem, cert_pem)],
+            root_certificates=client_ca_pem,
+            require_client_auth=client_ca_pem is not None,
+        )
+        server.add_secure_port(bind_address, creds)
+        LOG.info(
+            "TLS enabled (mutual=%s) for %s",
+            client_ca_pem is not None,
+            bind_address,
+        )
     server.start()
     LOG.info("trainer gRPC server listening on %s", bind_address)
     return server

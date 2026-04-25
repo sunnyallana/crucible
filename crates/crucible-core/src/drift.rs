@@ -487,6 +487,25 @@ pub fn evaluate(doc: &DriftDoc, reference: &DriftSamples, current: &DriftSamples
 
     for signal in &doc.signals {
         let score = eval_signal(signal, reference, current);
+        // Emit per-signal observability. Gauge for the most-recent
+        // computed value (None → skip; can't represent "missing" on a
+        // gauge cleanly without a separate up-style series).
+        if let Some(value) = score.value {
+            metrics::gauge!(
+                "crucible_drift_signal_value",
+                "signal" => signal.id.clone(),
+                "kind" => score.kind_label.clone(),
+            )
+            .set(value);
+        }
+        if matches!(score.outcome, TripOutcome::Tripped) {
+            metrics::counter!(
+                "crucible_drift_signal_trips_total",
+                "signal" => signal.id.clone(),
+                "kind" => score.kind_label.clone(),
+            )
+            .increment(1);
+        }
         match score.outcome {
             TripOutcome::Tripped => any_tripped = true,
             TripOutcome::Insufficient => any_insufficient = true,
@@ -494,6 +513,15 @@ pub fn evaluate(doc: &DriftDoc, reference: &DriftSamples, current: &DriftSamples
         }
         scores.push(score);
     }
+
+    let outcome_label = if any_tripped {
+        "tripped"
+    } else if any_insufficient {
+        "insufficient"
+    } else {
+        "ok"
+    };
+    metrics::counter!("crucible_drift_evaluations_total", "outcome" => outcome_label).increment(1);
 
     DriftReport {
         scores,

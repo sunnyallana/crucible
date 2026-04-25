@@ -17,11 +17,12 @@
 //!   5  — `loop run` eval driver failure
 
 mod loop_run;
+mod signing_key;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use crucible_core::{
     audit, drift, eval, promotion, validate, AuditPack, AuditSignature, DriftDoc, DriftReport,
@@ -202,6 +203,16 @@ enum LoopCommand {
         /// Path to a loop config YAML — see `examples/support.loop.yaml`.
         #[arg(long)]
         config: PathBuf,
+
+        /// Optional `host:port` to expose Prometheus `/metrics` on.
+        /// When set, the CLI installs a Prometheus recorder for the
+        /// duration of the run, runs the loop, and then **stays
+        /// alive until Ctrl-C** so a scraper can pull the final
+        /// counters. When omitted, metrics are emitted as no-ops
+        /// (zero overhead) and the CLI exits as soon as the loop
+        /// completes.
+        #[arg(long)]
+        metrics_addr: Option<String>,
     },
 }
 
@@ -215,6 +226,12 @@ enum TrainerCommand {
         /// to `http://` before dialing.
         #[arg(long, default_value = "127.0.0.1:50051")]
         addr: String,
+
+        /// Optional per-RPC deadline in seconds. When set, the call
+        /// fails (exit 1) with `DeadlineExceeded` rather than hanging
+        /// against an unresponsive but reachable worker.
+        #[arg(long)]
+        timeout_secs: Option<u64>,
     },
 }
 
@@ -236,9 +253,14 @@ enum AuditCommand {
         /// `examples/support.audit-context.json`.
         #[arg(long)]
         context: PathBuf,
-        /// Hex-encoded 32-byte ed25519 signing key (one line).
+        /// Signing-key reference. Accepts:
+        /// * a path to a file containing the hex-encoded 32-byte
+        ///   ed25519 signing key (legacy form);
+        /// * `file:<path>` — same as above, with explicit scheme;
+        /// * `keyring:<service>:<account>` — fetch from the OS
+        ///   keyring (mint via `audit keygen --keyring …`).
         #[arg(long)]
-        signing_key: PathBuf,
+        signing_key: String,
         /// Output path. The detached signature is written to
         /// `<out>.sig`.
         #[arg(long)]
@@ -254,6 +276,35 @@ enum AuditCommand {
         /// Path to the verifying key (hex-encoded ed25519 public key).
         #[arg(long)]
         verifying_key: PathBuf,
+    },
+    /// Mint a fresh ed25519 signing keypair. Writes the verifying
+    /// key (public; safe to commit / distribute) to a file. The
+    /// signing key (private) is written to a file path AND/OR the
+    /// OS keyring depending on which destination flags are passed —
+    /// at least one must be set.
+    ///
+    /// Use this once per environment (dev / staging / prod) to
+    /// produce the keys subsequent `audit emit` and `loop run`
+    /// invocations sign with.
+    Keygen {
+        /// Path to write the verifying key to. Hex-encoded, single
+        /// line, no trailing newline. Refused if the file already
+        /// exists (cowardly default — `--force` to overwrite).
+        #[arg(long)]
+        verifying_key_out: PathBuf,
+        /// Optional path to write the signing key to. Same format
+        /// as the verifying key file. Either `--signing-key-out` or
+        /// `--keyring` (or both) must be set.
+        #[arg(long)]
+        signing_key_out: Option<PathBuf>,
+        /// Optional `<service>:<account>` to store the signing key
+        /// under in the OS keyring.
+        #[arg(long)]
+        keyring: Option<String>,
+        /// Permit overwriting an existing `--verifying-key-out` /
+        /// `--signing-key-out` file.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -315,12 +366,29 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
                 signature,
                 verifying_key,
             } => cmd_audit_verify(&pack, &signature, &verifying_key),
+            AuditCommand::Keygen {
+                verifying_key_out,
+                signing_key_out,
+                keyring,
+                force,
+            } => cmd_audit_keygen(
+                &verifying_key_out,
+                signing_key_out.as_deref(),
+                keyring.as_deref(),
+                force,
+            )
+            .map(|()| ExitCode::SUCCESS),
         },
         Command::Trainer(sub) => match sub {
-            TrainerCommand::Health { addr } => cmd_trainer_health(&addr),
+            TrainerCommand::Health { addr, timeout_secs } => {
+                cmd_trainer_health(&addr, timeout_secs)
+            }
         },
         Command::Loop(sub) => match sub {
-            LoopCommand::Run { config } => cmd_loop_run(&config),
+            LoopCommand::Run {
+                config,
+                metrics_addr,
+            } => cmd_loop_run(&config, metrics_addr.as_deref()),
         },
         Command::Registry(sub) => cmd_registry(sub),
     }
@@ -521,7 +589,7 @@ fn cmd_audit_emit(
     promotion_path: &std::path::Path,
     drift_path: Option<&std::path::Path>,
     context_path: &std::path::Path,
-    signing_key_path: &std::path::Path,
+    signing_key_uri: &str,
     out_path: &std::path::Path,
 ) -> Result<()> {
     let promotion_json = std::fs::read_to_string(promotion_path)
@@ -546,7 +614,11 @@ fn cmd_audit_emit(
     let context: AuditContext = serde_json::from_str(&context_json)
         .with_context(|| format!("failed to parse {}", context_path.display()))?;
 
-    let signing_key_hex = read_key_file(signing_key_path)?;
+    // Bare paths from the CLI flag resolve relative to the cwd
+    // (matching prior behaviour); `keyring:…` URIs go through the OS
+    // secret store. `file:…` is accepted as an explicit scheme.
+    let signing_key_hex = signing_key::resolve_uri(signing_key_uri, None)
+        .context("resolve --signing-key reference")?;
 
     let pack = AuditPack {
         schema_version: SCHEMA_VERSION.into(),
@@ -633,6 +705,83 @@ fn cmd_audit_verify(
     }
 }
 
+fn cmd_audit_keygen(
+    verifying_key_out: &std::path::Path,
+    signing_key_out: Option<&std::path::Path>,
+    keyring_uri: Option<&str>,
+    force: bool,
+) -> Result<()> {
+    if signing_key_out.is_none() && keyring_uri.is_none() {
+        bail!("must specify at least one signing-key destination: --signing-key-out or --keyring");
+    }
+
+    // Optional keyring URI — `<service>:<account>` (no `keyring:`
+    // prefix here; the flag context is unambiguous).
+    let keyring_target = keyring_uri
+        .map(|s| {
+            s.split_once(':')
+                .map(|(svc, acct)| (svc.to_string(), acct.to_string()))
+                .ok_or_else(|| anyhow::anyhow!("--keyring must be <service>:<account>, got {s:?}"))
+        })
+        .transpose()?;
+    if let Some((svc, acct)) = &keyring_target {
+        if svc.is_empty() || acct.is_empty() {
+            bail!("--keyring service and account must both be non-empty");
+        }
+    }
+
+    // Refuse to clobber a key file unless --force is passed. Losing
+    // a signing key by overwriting it is the kind of mistake we
+    // should make impossible by default.
+    if !force {
+        if verifying_key_out.exists() {
+            bail!(
+                "verifying-key file already exists at {} (re-run with --force to overwrite)",
+                verifying_key_out.display()
+            );
+        }
+        if let Some(p) = signing_key_out {
+            if p.exists() {
+                bail!(
+                    "signing-key file already exists at {} (re-run with --force to overwrite)",
+                    p.display()
+                );
+            }
+        }
+    }
+
+    let (sk_hex, vk_hex) = audit::generate_keypair();
+
+    std::fs::write(verifying_key_out, vk_hex.as_bytes())
+        .with_context(|| format!("write verifying key to {}", verifying_key_out.display()))?;
+
+    if let Some(p) = signing_key_out {
+        std::fs::write(p, sk_hex.as_bytes())
+            .with_context(|| format!("write signing key to {}", p.display()))?;
+    }
+
+    if let Some((svc, acct)) = &keyring_target {
+        signing_key::store_keyring(svc, acct, &sk_hex)
+            .with_context(|| format!("store signing key in keyring {svc}:{acct}"))?;
+    }
+
+    // Tell the operator exactly where each artifact landed. The
+    // verifying-key destination is always present; signing-key dests
+    // depend on the flags they passed.
+    println!("ok  generated ed25519 keypair");
+    println!(
+        "    verifying key (public)  → {}",
+        verifying_key_out.display()
+    );
+    if let Some(p) = signing_key_out {
+        println!("    signing key (private)   → {}", p.display());
+    }
+    if let Some((svc, acct)) = &keyring_target {
+        println!("    signing key (private)   → keyring {svc}:{acct}");
+    }
+    Ok(())
+}
+
 /// First 8 + last 4 chars of a hex string, joined by `…`. Cheap
 /// identification for CLI output without dumping 64 chars per line.
 fn short(hex: &str) -> String {
@@ -656,11 +805,11 @@ fn sig_path_for(out: &std::path::Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn cmd_loop_run(config_path: &std::path::Path) -> Result<ExitCode> {
-    loop_run::run(config_path)
+fn cmd_loop_run(config_path: &std::path::Path, metrics_addr: Option<&str>) -> Result<ExitCode> {
+    loop_run::run(config_path, metrics_addr)
 }
 
-fn cmd_trainer_health(addr: &str) -> Result<ExitCode> {
+fn cmd_trainer_health(addr: &str, timeout_secs: Option<u64>) -> Result<ExitCode> {
     // Local tokio runtime — keeps the rest of the CLI synchronous.
     // `current_thread` is enough; we only run one blocking async call.
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -676,10 +825,16 @@ fn cmd_trainer_health(addr: &str) -> Result<ExitCode> {
         let mut client = crucible_worker_client::TrainerClient::connect(uri.clone())
             .await
             .with_context(|| format!("connect to trainer at {uri}"))?;
-        client
-            .health_check()
-            .await
-            .context("HealthCheck RPC failed")
+        match timeout_secs {
+            Some(secs) => client
+                .health_check_with_timeout(std::time::Duration::from_secs(secs))
+                .await
+                .context("HealthCheck RPC failed"),
+            None => client
+                .health_check()
+                .await
+                .context("HealthCheck RPC failed"),
+        }
     })?;
     println!(
         "ok  {}  ({})",
@@ -746,7 +901,10 @@ fn cmd_registry_list(root: &std::path::Path) -> Result<ExitCode> {
                     .as_ref()
                     .map(|tc| tc.model_digest.as_str())
                     .unwrap_or("-");
-                println!("{}\t{}\t{}\t{}", pack.pack_id, decision, pack.created_at, digest);
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    pack.pack_id, decision, pack.created_at, digest
+                );
             }
             Ok(None) => println!("{id}\t<missing>\t-\t-"),
             Err(e) => println!("{id}\t<corrupt: {e}>\t-\t-"),
@@ -762,8 +920,7 @@ fn cmd_registry_get(root: &std::path::Path, pack_id: &str) -> Result<ExitCode> {
             let bytes = pack
                 .to_canonical_json()
                 .context("serialize canonical JSON")?;
-            std::io::Write::write_all(&mut std::io::stdout(), &bytes)
-                .context("write to stdout")?;
+            std::io::Write::write_all(&mut std::io::stdout(), &bytes).context("write to stdout")?;
             println!();
             Ok(ExitCode::SUCCESS)
         }
@@ -862,9 +1019,7 @@ fn cmd_registry_walk(root: &std::path::Path, project: &str) -> Result<ExitCode> 
     let (pack, _sig) = match r.get_pack(&champion).context("get champion pack")? {
         Some(p) => p,
         None => {
-            bail!(
-                "champion alias for {project:?} points at {champion:?}, but the pack is missing"
-            );
+            bail!("champion alias for {project:?} points at {champion:?}, but the pack is missing");
         }
     };
 

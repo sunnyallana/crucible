@@ -50,7 +50,10 @@ struct LoopYaml {
     champion_scores: PathBuf,
     trainer: TrainerYaml,
     evaluator: EvalYaml,
-    signing_key: PathBuf,
+    /// Signing-key reference. Accepts a bare path, a `file:<path>`
+    /// URI, or `keyring:<service>:<account>` to pull from the OS
+    /// keyring.
+    signing_key: String,
     out: PathBuf,
     /// Optional registry block. When present, the CLI reads the
     /// previous champion via [`crucible_registry::FileRegistry`],
@@ -89,6 +92,9 @@ enum TriggerYaml {
     Manual,
 }
 
+// Variants are parsed once at CLI startup, never in a hot path —
+// the size delta between Fixed and Grpc (with TLS) is irrelevant.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(
     tag = "kind",
@@ -106,14 +112,53 @@ enum TrainerYaml {
     },
     /// Drive a live Python worker over gRPC. Auto-prefixes
     /// `host:port` with `http://`. The orchestrator owns retry
-    /// policy: the driver fails closed; the connect timeout is
-    /// configurable but defaults to 5 s.
+    /// policy: the driver fails closed.
+    ///
+    /// Three independent deadlines, each optional:
+    /// * `connectTimeoutSecs` — bound on dialing the worker
+    ///   (defaults to 5 s).
+    /// * `requestDeadlineSecs` — bound on the initial
+    ///   StartTraining RPC (server returning a streaming response).
+    ///   Propagated server-side via tonic's `grpc-timeout` header.
+    /// * `eventDeadlineSecs` — bound on the gap between two
+    ///   consecutive progress events. Catches a stalled server
+    ///   mid-stream where the connection is alive but training has
+    ///   wedged. Suitable values are minutes, not seconds — real
+    ///   training has natural quiet periods between checkpoints.
     Grpc {
         addr: String,
         request: GrpcRequestYaml,
         #[serde(default)]
         connect_timeout_secs: Option<u64>,
+        #[serde(default)]
+        request_deadline_secs: Option<u64>,
+        #[serde(default)]
+        event_deadline_secs: Option<u64>,
+        /// Optional mTLS material. When present, the driver dials
+        /// over HTTPS and presents the supplied client cert. All
+        /// three PEM paths resolve relative to the YAML's parent
+        /// (matching the rest of the file).
+        #[serde(default)]
+        tls: Option<TlsYaml>,
     },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TlsYaml {
+    /// Path to the CA bundle the client trusts to sign the
+    /// server's cert. PEM-encoded.
+    ca_pem: PathBuf,
+    /// Path to the client cert presented for mutual auth. PEM.
+    client_cert_pem: PathBuf,
+    /// Path to the client key paired with `client_cert_pem`. PEM.
+    client_key_pem: PathBuf,
+    /// Optional explicit SAN to validate against the server cert.
+    /// When omitted, the host portion of `addr` is used — fine for
+    /// hostname connects, required when dialing by IP without a
+    /// matching IP SAN on the cert.
+    #[serde(default)]
+    domain_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -158,7 +203,7 @@ enum EvalYaml {
     },
 }
 
-pub fn run(config_path: &Path) -> Result<ExitCode> {
+pub fn run(config_path: &Path, metrics_addr: Option<&str>) -> Result<ExitCode> {
     let yaml = std::fs::read_to_string(config_path)
         .with_context(|| format!("failed to read {}", config_path.display()))?;
     let cfg: LoopYaml = serde_yaml::from_str(&yaml)
@@ -199,10 +244,14 @@ pub fn run(config_path: &Path) -> Result<ExitCode> {
         .with_context(|| format!("failed to parse {}", champ_path.display()))?;
 
     let trigger = build_trigger(&cfg.trigger, &base)?;
-    let (mut trainer, trained_model_for_log) = build_trainer(&cfg.trainer);
+    let (mut trainer, trained_model_for_log) = build_trainer(&cfg.trainer, &base)?;
     let mut evaluator: Box<dyn EvalDriver> = build_evaluator(&cfg.evaluator, &base)?;
 
-    let signing_key_hex = read_signing_key(&resolve(&cfg.signing_key))?;
+    // Bare paths in `signingKey` resolve relative to the YAML's
+    // parent (matching the rest of the file); `keyring:…` URIs go
+    // through the OS keyring instead.
+    let signing_key_hex = crate::signing_key::resolve_uri(&cfg.signing_key, Some(&base))
+        .context("resolve signingKey reference")?;
 
     // Open the registry (if configured) and pre-load lineage from
     // the previous champion. The loop crate stays pure — only the
@@ -251,35 +300,81 @@ pub fn run(config_path: &Path) -> Result<ExitCode> {
         revert_instructions,
     };
 
-    // Local single-threaded runtime keeps the rest of the CLI
-    // synchronous — matches `trainer health`'s pattern.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("build tokio runtime")?;
+    // Multi-thread when the Prometheus exporter is wired up so the
+    // exporter's HTTP listener and the loop's gRPC client can run
+    // concurrently. Default current_thread otherwise — same shape
+    // as before, no overhead added.
+    let rt = if metrics_addr.is_some() {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .context("build multi-thread tokio runtime")?
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("build current_thread tokio runtime")?
+    };
 
-    let outcome = rt
-        .block_on(async { execute_loop(loop_cfg, trainer.as_mut(), evaluator.as_mut()).await })
-        .context("execute_loop")?;
+    let metrics_addr_owned = metrics_addr.map(|s| s.to_string());
+    let cfg_pack_id = cfg.pack_id.clone();
+    let cfg_run_id = cfg.run_id.clone();
+    let out_path = resolve(&cfg.out);
 
-    // Write to disk (and persist to registry on a Promote).
-    let exit = emit_outcome(
-        &outcome,
-        &resolve(&cfg.out),
-        &cfg.run_id,
-        trained_model_for_log,
-    )?;
-    if let (Some(rh), LoopOutcome::Promoted { pack, envelope, .. }) = (&registry_handle, &outcome) {
-        rh.registry.put_pack(pack, envelope)?;
-        rh.registry.set_champion(&rh.project, &cfg.pack_id)?;
-        println!(
-            "[{}] registered → {} (champion: {})",
-            cfg.run_id,
-            rh.registry.root().display(),
-            rh.project
-        );
-    }
+    let exit = rt.block_on(async move {
+        // Install the Prometheus exporter inside the runtime so its
+        // HTTP listener spawns on a runtime-owned task. Failure here
+        // is fatal — silently degrading to no metrics would hide a
+        // misconfigured deploy.
+        if let Some(addr) = metrics_addr_owned.as_deref() {
+            install_prometheus_exporter(addr)
+                .with_context(|| format!("install Prometheus exporter on {addr}"))?;
+            eprintln!("metrics endpoint: http://{addr}/metrics");
+        }
+
+        let outcome = execute_loop(loop_cfg, trainer.as_mut(), evaluator.as_mut())
+            .await
+            .context("execute_loop")?;
+
+        let exit = emit_outcome(&outcome, &out_path, &cfg_run_id, trained_model_for_log)?;
+        if let (Some(rh), LoopOutcome::Promoted { pack, envelope, .. }) =
+            (&registry_handle, &outcome)
+        {
+            rh.registry.put_pack(pack, envelope)?;
+            rh.registry.set_champion(&rh.project, &cfg_pack_id)?;
+            println!(
+                "[{}] registered → {} (champion: {})",
+                cfg_run_id,
+                rh.registry.root().display(),
+                rh.project
+            );
+        }
+
+        // Keep the exporter alive for scraping after the loop has
+        // produced its terminal counters. Without this the CLI would
+        // exit before a scraper polls /metrics — usually within
+        // milliseconds of the loop finishing.
+        if let Some(addr) = metrics_addr_owned.as_deref() {
+            eprintln!("loop done — exporter still serving on {addr}; Ctrl-C to exit");
+            let _ = tokio::signal::ctrl_c().await;
+            eprintln!("shutting down exporter");
+        }
+        Ok::<_, anyhow::Error>(exit)
+    })?;
+
     Ok(exit)
+}
+
+fn install_prometheus_exporter(addr: &str) -> Result<()> {
+    use std::net::SocketAddr;
+    let parsed: SocketAddr = addr
+        .parse()
+        .with_context(|| format!("parse metrics-addr {addr:?} as host:port"))?;
+    metrics_exporter_prometheus::PrometheusBuilder::new()
+        .with_http_listener(parsed)
+        .install()
+        .map_err(|e| anyhow::anyhow!("install Prometheus exporter: {e}"))?;
+    Ok(())
 }
 
 struct RegistryHandle {
@@ -333,7 +428,10 @@ fn build_trigger(t: &TriggerYaml, base: &Path) -> Result<LoopTrigger> {
     }
 }
 
-fn build_trainer(t: &TrainerYaml) -> (Box<dyn TrainingDriver>, Option<TrainedModel>) {
+fn build_trainer(
+    t: &TrainerYaml,
+    base: &Path,
+) -> Result<(Box<dyn TrainingDriver>, Option<TrainedModel>)> {
     match t {
         TrainerYaml::Fixed {
             model_uri,
@@ -345,12 +443,15 @@ fn build_trainer(t: &TrainerYaml) -> (Box<dyn TrainingDriver>, Option<TrainedMod
                 digest: digest.clone(),
                 total_steps: *total_steps,
             };
-            (Box::new(FixedTrainer::ok(m.clone())), Some(m))
+            Ok((Box::new(FixedTrainer::ok(m.clone())), Some(m)))
         }
         TrainerYaml::Grpc {
             addr,
             request,
             connect_timeout_secs,
+            request_deadline_secs,
+            event_deadline_secs,
+            tls,
         } => {
             let req = GrpcTrainerRequest {
                 base_model: request.base_model.clone(),
@@ -364,18 +465,44 @@ fn build_trainer(t: &TrainerYaml) -> (Box<dyn TrainingDriver>, Option<TrainedMod
                 batch_size: request.batch_size,
                 seed_material: request.seed_material.clone(),
             };
-            let driver = match connect_timeout_secs {
-                Some(secs) => GrpcTrainer::with_connect_timeout(
+            let connect = connect_timeout_secs
+                .map(std::time::Duration::from_secs)
+                .unwrap_or(std::time::Duration::from_secs(5));
+            let request_deadline = request_deadline_secs.map(std::time::Duration::from_secs);
+            let event_deadline = event_deadline_secs.map(std::time::Duration::from_secs);
+            let mut driver = if request_deadline.is_some() || event_deadline.is_some() {
+                GrpcTrainer::with_deadlines(
                     addr.clone(),
                     req,
-                    std::time::Duration::from_secs(*secs),
-                ),
-                None => GrpcTrainer::new(addr.clone(), req),
+                    connect,
+                    request_deadline,
+                    event_deadline,
+                )
+            } else {
+                GrpcTrainer::with_connect_timeout(addr.clone(), req, connect)
             };
+            if let Some(t) = tls {
+                let ca_pem = std::fs::read(base.join(&t.ca_pem))
+                    .with_context(|| format!("read TLS ca_pem {}", t.ca_pem.display()))?;
+                let client_cert_pem =
+                    std::fs::read(base.join(&t.client_cert_pem)).with_context(|| {
+                        format!("read TLS client_cert_pem {}", t.client_cert_pem.display())
+                    })?;
+                let client_key_pem =
+                    std::fs::read(base.join(&t.client_key_pem)).with_context(|| {
+                        format!("read TLS client_key_pem {}", t.client_key_pem.display())
+                    })?;
+                driver = driver.with_tls(crucible_loop::drivers::grpc::GrpcTlsConfig {
+                    ca_pem,
+                    client_cert_pem,
+                    client_key_pem,
+                    domain_name: t.domain_name.clone(),
+                });
+            }
             // The grpc driver doesn't know the trained-model details
             // until it's drained the stream; the log line at exit
             // skips the digest hint.
-            (Box::new(driver), None)
+            Ok((Box::new(driver), None))
         }
     }
 }
@@ -418,12 +545,6 @@ fn build_evaluator(e: &EvalYaml, base: &Path) -> Result<Box<dyn EvalDriver>> {
             Ok(Box::new(driver))
         }
     }
-}
-
-fn read_signing_key(path: &Path) -> Result<String> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read signing key {}", path.display()))?;
-    Ok(raw.trim().to_string())
 }
 
 fn emit_outcome(

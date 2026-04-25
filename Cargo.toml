@@ -31,12 +31,26 @@ async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
 # ed25519 signing for audit packs. Uses pure-Rust curve25519-dalek;
 # cosign-compatible wire format (cosign accepts ed25519 keys).
-ed25519-dalek = "2"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+# OS keyring access for the `audit keygen` / signing-key-resolution
+# path. Each platform-native backend uses the OS's secret store
+# (Windows Credential Manager / macOS Keychain / linux-keyutils) so
+# we don't drag in DBus on Linux or Security framework headaches.
+# Library crates depend only on `keyring` directly; opt-in via
+# `--signing-key keyring:<service>:<account>` URI at the CLI layer.
+keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "linux-native"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
 schemars = { version = "0.8", features = ["preserve_order"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 prost = "0.13"
+# Metrics facade. Library crates depend only on the `metrics`
+# trait/macro crate; the CLI registers a Prometheus exporter at
+# runtime. Without an exporter the macros are no-ops, so the
+# existing one-shot flows pay zero overhead by default.
+metrics = "0.24"
+metrics-exporter-prometheus = { version = "0.16", default-features = false, features = ["http-listener"] }
 # protoc shipped as a pure-Rust build-dependency so neither dev
 # machines nor CI need a system protoc install. tonic-build points at
 # the PROTOC env var we set in each build.rs.
@@ -49,12 +63,19 @@ regex = "1.10"
 # alongside the signature envelope.
 sha2 = "0.10"
 thiserror = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "io-util", "signal"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 # gRPC client + server for the Rust↔Python trainer boundary.
 # Boundary contract: proto/crucible-trainer-v1.proto.
-tonic = "0.12"
+# `tls` enables tokio-rustls — wired in by GrpcTrainer when an
+# operator passes a TLS config (CA + client cert + client key).
+tonic = { version = "0.12", features = ["tls"] }
 tonic-build = "0.12"
+# Test cert generation. Used only by an example program that mints
+# the self-signed CA + server cert + client cert under
+# `examples/tls/`. Not a production runtime dep — operators bring
+# their own PKI; we just consume the PEMs.
+rcgen = { version = "0.13", features = ["pem"] }
 # Structured logging / spans. tracing is the standard Rust async
 # observability crate; subscriber is only needed in binary + test
 # crates. Orchestrator wraps every phase in a span so correlation

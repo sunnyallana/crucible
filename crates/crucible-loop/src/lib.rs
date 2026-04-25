@@ -350,6 +350,7 @@ pub async fn execute_loop(
             let t = Instant::now();
             let drift_span = tracing::info_span!("phase.drift_check");
             let report = drift_span.in_scope(|| drift::evaluate(doc, reference, current));
+            record_phase("drift_check", "ok", t.elapsed());
             tracing::info!(
                 tripped = report.tripped,
                 insufficient = report.insufficient,
@@ -358,6 +359,7 @@ pub async fn execute_loop(
             );
             if !report.tripped {
                 tracing::info!("no drift tripped — short-circuit");
+                record_outcome("no_drift");
                 return Ok(LoopOutcome::NoDriftDetected { report });
             }
             Some(report)
@@ -375,6 +377,7 @@ pub async fn execute_loop(
         let res = train_span.in_scope(|| trainer.train(&run_id));
         match res.await {
             Ok(m) => {
+                record_phase("train", "ok", t.elapsed());
                 tracing::info!(
                     digest = %m.digest,
                     total_steps = m.total_steps,
@@ -384,7 +387,9 @@ pub async fn execute_loop(
                 m
             }
             Err(err) => {
+                record_phase("train", "failed", t.elapsed());
                 tracing::error!(reason = %err.reason, recoverable = err.recoverable, "training failed");
+                record_outcome("training_failed");
                 return Ok(LoopOutcome::TrainingFailed {
                     drift_report,
                     error: err,
@@ -400,11 +405,14 @@ pub async fn execute_loop(
         let res = eval_span.in_scope(|| evaluator.score(&trained));
         match res.await {
             Ok(scores) => {
+                record_phase("eval", "ok", t.elapsed());
                 tracing::info!(elapsed_ms = t.elapsed().as_millis() as u64, "eval complete");
                 scores
             }
             Err(err) => {
+                record_phase("eval", "failed", t.elapsed());
                 tracing::error!(reason = %err.reason, "eval failed");
+                record_outcome("eval_failed");
                 return Ok(LoopOutcome::EvalFailed {
                     drift_report,
                     trained,
@@ -416,41 +424,78 @@ pub async fn execute_loop(
 
     // Phase 4 — promotion decision
     let decision = {
+        let t = Instant::now();
         let promote_span = tracing::info_span!("phase.promote");
-        promote_span.in_scope(|| {
+        let d = promote_span.in_scope(|| {
             promotion::decide(
                 &config.promotion_rule,
                 &config.champion_scores,
                 &challenger_scores,
             )
-        })
+        });
+        record_phase("promote", "ok", t.elapsed());
+        d
     };
     tracing::info!(decision = decision_label(&decision), "promotion decided");
 
     // Phase 5 — audit pack + signing
     let (pack, envelope) = {
+        let t = Instant::now();
         let audit_span = tracing::info_span!("phase.audit");
-        audit_span.in_scope(|| emit_pack(&config, &decision, drift_report.clone()))?
+        let result = audit_span.in_scope(|| emit_pack(&config, &decision, drift_report.clone()));
+        match &result {
+            Ok(_) => record_phase("audit", "ok", t.elapsed()),
+            Err(_) => record_phase("audit", "failed", t.elapsed()),
+        }
+        result?
     };
     tracing::info!(digest = %envelope.digest, "audit pack signed");
 
-    Ok(match decision {
-        PromotionDecision::Promote { .. } => LoopOutcome::Promoted {
-            decision,
-            pack,
-            envelope,
-        },
-        PromotionDecision::Reject { .. } => LoopOutcome::Rejected {
-            decision,
-            pack,
-            envelope,
-        },
-        PromotionDecision::NeedsReview { .. } => LoopOutcome::NeedsReview {
-            decision,
-            pack,
-            envelope,
-        },
-    })
+    let outcome = match decision {
+        PromotionDecision::Promote { .. } => {
+            record_outcome("promoted");
+            LoopOutcome::Promoted {
+                decision,
+                pack,
+                envelope,
+            }
+        }
+        PromotionDecision::Reject { .. } => {
+            record_outcome("rejected");
+            LoopOutcome::Rejected {
+                decision,
+                pack,
+                envelope,
+            }
+        }
+        PromotionDecision::NeedsReview { .. } => {
+            record_outcome("needs_review");
+            LoopOutcome::NeedsReview {
+                decision,
+                pack,
+                envelope,
+            }
+        }
+    };
+    Ok(outcome)
+}
+
+fn record_phase(phase: &'static str, outcome: &'static str, elapsed: std::time::Duration) {
+    metrics::counter!(
+        "crucible_loop_phases_total",
+        "phase" => phase,
+        "outcome" => outcome,
+    )
+    .increment(1);
+    metrics::histogram!(
+        "crucible_loop_phase_duration_seconds",
+        "phase" => phase,
+    )
+    .record(elapsed.as_secs_f64());
+}
+
+fn record_outcome(outcome: &'static str) {
+    metrics::counter!("crucible_loop_runs_total", "outcome" => outcome).increment(1);
 }
 
 fn emit_pack(

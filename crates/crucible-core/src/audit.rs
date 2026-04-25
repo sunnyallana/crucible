@@ -586,6 +586,38 @@ pub fn sha256_digest_string(bytes: &[u8]) -> String {
 // Sign / verify
 // ---------------------------------------------------------------------------
 
+/// Generate a fresh ed25519 keypair using the OS CSPRNG. Returns
+/// `(signing_key_hex, verifying_key_hex)` — both 64-char lowercase
+/// hex, ready to round-trip through [`sign`] and [`verify`].
+///
+/// The signing key is the 32-byte ed25519 seed; the verifying key
+/// is the corresponding 32-byte public key. Callers that store the
+/// signing key in a secret manager (OS keyring, vault, HSM) should
+/// hex-encode it on store and hex-decode on retrieve so the on-wire
+/// format never sees raw bytes.
+pub fn generate_keypair() -> (String, String) {
+    let mut csprng = rand_core::OsRng;
+    let sk = SigningKey::generate(&mut csprng);
+    let vk: VerifyingKey = sk.verifying_key();
+    (hex_encode(&sk.to_bytes()), hex_encode(vk.as_bytes()))
+}
+
+/// Derive the verifying key from a hex-encoded signing key. Used
+/// when an operator has the signing key in a keyring and wants to
+/// confirm which verifying key it pairs with — without round-tripping
+/// through a sign call.
+pub fn derive_verifying_key(signing_key_hex: &str) -> Result<String, AuditError> {
+    let sk_bytes = decode_key_hex(signing_key_hex, "signingKey", 32)?;
+    let sk_arr: [u8; 32] = sk_bytes
+        .try_into()
+        .map_err(|_| AuditError::BadSigningKeyLength {
+            len: signing_key_hex.len(),
+        })?;
+    let sk = SigningKey::from_bytes(&sk_arr);
+    let vk: VerifyingKey = sk.verifying_key();
+    Ok(hex_encode(vk.as_bytes()))
+}
+
 /// Sign a pack with `signing_key_hex` (32 bytes, hex-encoded) and
 /// return the detached envelope.
 pub fn sign(pack: &AuditPack, signing_key_hex: &str) -> Result<AuditSignature, AuditError> {
@@ -601,6 +633,8 @@ pub fn sign(pack: &AuditPack, signing_key_hex: &str) -> Result<AuditSignature, A
     let bytes = pack.to_canonical_json()?;
     let digest = sha256_digest_string(&bytes);
     let sig: Signature = sk.sign(&bytes);
+
+    metrics::counter!("crucible_audit_packs_emitted_total").increment(1);
 
     Ok(AuditSignature {
         algorithm: ALG_ED25519.into(),
@@ -1271,6 +1305,39 @@ mod tests {
         let p = sample_pack();
         assert!(matches!(
             sign(&p, "abcd"),
+            Err(AuditError::BadSigningKeyLength { .. })
+        ));
+    }
+
+    #[test]
+    fn generate_keypair_round_trips_through_sign_and_verify() {
+        let (sk, vk) = generate_keypair();
+        // Hex shape: 64 chars each (32 bytes hex-encoded).
+        assert_eq!(sk.len(), 64);
+        assert_eq!(vk.len(), 64);
+        // Derived VK matches the one returned alongside the SK.
+        assert_eq!(derive_verifying_key(&sk).unwrap(), vk);
+        // End-to-end: sign with the fresh key, verify the envelope.
+        let p = sample_pack();
+        let env = sign(&p, &sk).unwrap();
+        assert_eq!(env.public_key, vk);
+        verify(&p, &env).expect("freshly generated key signs+verifies");
+    }
+
+    #[test]
+    fn generate_keypair_yields_fresh_keys_each_call() {
+        // OsRng — two consecutive calls must not collide. (One-in-2^256
+        // odds; if this flakes the heat death of the universe is
+        // already a concern.)
+        let (a, _) = generate_keypair();
+        let (b, _) = generate_keypair();
+        assert_ne!(a, b, "consecutive generate_keypair calls collided");
+    }
+
+    #[test]
+    fn derive_verifying_key_rejects_bad_input() {
+        assert!(matches!(
+            derive_verifying_key("abcd"),
             Err(AuditError::BadSigningKeyLength { .. })
         ));
     }

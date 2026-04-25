@@ -11,6 +11,7 @@ Tests are CPU-only and run in a few hundred milliseconds total.
 
 from __future__ import annotations
 
+import pathlib
 import socket
 from contextlib import closing, contextmanager
 
@@ -20,7 +21,12 @@ import pytest
 from crucible_trainer import __version__
 from crucible_trainer.generated import crucible_trainer_v1_pb2 as pb
 from crucible_trainer.generated import crucible_trainer_v1_pb2_grpc as pb_grpc
-from crucible_trainer.server import serve
+from crucible_trainer.server import TlsConfig, serve
+
+# Repo-root-relative path to the committed test PKI.
+# Re-mint with `cargo run --example gen_test_certs -- examples/tls`.
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
+_TLS_DIR = _REPO_ROOT / "examples" / "tls"
 
 
 def _free_port() -> int:
@@ -166,6 +172,76 @@ def test_start_training_completion_digest_changes_with_run_id():
 # ---------------------------------------------------------------------------
 # Error surface
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    not (_TLS_DIR / "server.crt").exists(),
+    reason=f"TLS fixtures not minted; run cargo example gen_test_certs (looked under {_TLS_DIR})",
+)
+def test_mtls_server_accepts_a_valid_client_cert():
+    """End-to-end mTLS: server requires client auth, client presents
+    a cert signed by the same CA, the RPC succeeds. Validates the
+    Python serve()'s TLS plumbing matches what the Rust client
+    expects on the wire."""
+    port = _free_port()
+    server = serve(
+        bind_address=f"127.0.0.1:{port}",
+        tls=TlsConfig(
+            server_cert=str(_TLS_DIR / "server.crt"),
+            server_key=str(_TLS_DIR / "server.key"),
+            client_ca=str(_TLS_DIR / "ca.crt"),
+        ),
+    )
+    try:
+        ca_pem = (_TLS_DIR / "ca.crt").read_bytes()
+        client_cert = (_TLS_DIR / "client.crt").read_bytes()
+        client_key = (_TLS_DIR / "client.key").read_bytes()
+        creds = grpc.ssl_channel_credentials(
+            root_certificates=ca_pem,
+            private_key=client_key,
+            certificate_chain=client_cert,
+        )
+        # Override the SNI / authority to match the server cert's
+        # DNS SAN. The cert's IP SAN covers 127.0.0.1, but using
+        # the DNS form keeps this aligned with how the Rust client
+        # behaves when an explicit `domain_name` is set.
+        opts = (("grpc.ssl_target_name_override", "localhost"),)
+        channel = grpc.secure_channel(f"127.0.0.1:{port}", creds, options=opts)
+        stub = pb_grpc.TrainerStub(channel)
+        resp = stub.HealthCheck(pb.HealthCheckRequest())
+        assert "cpu-dry-run" in resp.capabilities
+        channel.close()
+    finally:
+        server.stop(grace=1.0).wait()
+
+
+@pytest.mark.skipif(
+    not (_TLS_DIR / "server.crt").exists(),
+    reason=f"TLS fixtures not minted; run cargo example gen_test_certs (looked under {_TLS_DIR})",
+)
+def test_mtls_server_rejects_a_plain_client():
+    """Same server config but the client connects on an insecure
+    channel — the server must refuse, not silently downgrade."""
+    port = _free_port()
+    server = serve(
+        bind_address=f"127.0.0.1:{port}",
+        tls=TlsConfig(
+            server_cert=str(_TLS_DIR / "server.crt"),
+            server_key=str(_TLS_DIR / "server.key"),
+            client_ca=str(_TLS_DIR / "ca.crt"),
+        ),
+    )
+    try:
+        channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+        stub = pb_grpc.TrainerStub(channel)
+        with pytest.raises(grpc.RpcError):
+            stub.HealthCheck(
+                pb.HealthCheckRequest(),
+                timeout=2.0,
+            )
+        channel.close()
+    finally:
+        server.stop(grace=1.0).wait()
 
 
 def test_start_training_propagates_server_stop_to_client():

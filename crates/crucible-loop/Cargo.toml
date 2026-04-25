@@ -10,6 +10,7 @@ description = "The closed-loop orchestrator: drift → train → eval → promot
 async-trait = { workspace = true }
 crucible-core = { path = "../crucible-core" }
 crucible-worker-client = { path = "../crucible-worker-client" }
+metrics = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -19,4 +20,7 @@ tonic = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# Mint mTLS certs in-test so the TLS path is exercised without
+# committed fixtures or CI-wiring brittleness.
+rcgen = { workspace = true }
 tracing-subscriber = { workspace = true }

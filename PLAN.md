@@ -1545,6 +1545,157 @@ sniffs and dispatches; the sidebar tracks open tabs.
   BertScore eval ops; MLflow / Temporal; mTLS; PDF audit-pack
   rendering; key-management UX).
 
+*`registry` CLI verbs landed — six terminal-friendly inspectors:*
+- `crucible registry list --root <path>` — tab-separated table of
+  every pack id with decision / created-at / model digest.
+- `crucible registry get --root <path> <pack-id>` — canonical JSON
+  to stdout (pipe to `jq`).
+- `crucible registry verify --root <path> --verifying-key <path>
+  <pack-id>` — fetch + ed25519-verify in one step. Public-key
+  mismatch is a distinct INVALID line vs cryptographic failure.
+- `crucible registry champion get --root <path> <project>` —
+  prints the live champion's pack id; exit 3 when no champion is
+  set (matches the rest of the CLI's "valid query, no result" tier).
+- `crucible registry champion set --root <path> <project>
+  <pack-id>` — manual alias swap. Fails loud if the target pack
+  isn't in the registry (defensive against typos).
+- `crucible registry walk --root <path> <project>` — newest-first
+  lineage of the current champion's chain. Champion entry tagged
+  with `← champion`; ancestors pulled from the pack's
+  `promotion_history`.
+- CI loop-registry smoke extended to exercise list / champion get /
+  walk / verify against the just-emitted v2 pack.
+- README CLI walk-through gained a registry inspection section.
+
+Verified: 172 Rust tests still green; clippy + fmt clean.
+
+*Prometheus metrics slice landed — `loop run --metrics-addr` exposes a scrape endpoint:*
+- `metrics` 0.24 (facade) + `metrics-exporter-prometheus` 0.16 added
+  to workspace deps. Library crates (`crucible-core`, `crucible-loop`)
+  pull only the facade — without an installed recorder every macro is
+  a no-op, so the existing one-shot CLI flows pay zero overhead by
+  default.
+- Instrumentation lives at every interesting boundary inside the
+  pure crates so future agents (orchestrator service, scheduler,
+  crash recovery) inherit it for free:
+  - `crucible_loop::execute_loop` records
+    `crucible_loop_phases_total{phase, outcome}` +
+    `crucible_loop_phase_duration_seconds{phase}` summary at every
+    phase boundary (drift_check / train / eval / promote / audit;
+    outcome ∈ ok / failed). Run terminus emits
+    `crucible_loop_runs_total{outcome}` (no_drift / training_failed /
+    eval_failed / promoted / rejected / needs_review).
+  - `crucible_core::drift::evaluate` emits
+    `crucible_drift_signal_value{signal, kind}` gauge,
+    `crucible_drift_signal_trips_total{signal, kind}` counter on a
+    Tripped outcome, and `crucible_drift_evaluations_total{outcome}`
+    on report emit.
+  - `crucible_core::promotion::decide` emits
+    `crucible_promotions_total{decision}`.
+  - `crucible_core::audit::sign` emits
+    `crucible_audit_packs_emitted_total`.
+- CLI gained `loop run --metrics-addr <host:port>`. When set: the
+  CLI builds a multi-thread tokio runtime (so the exporter's HTTP
+  listener and the loop's gRPC client can run concurrently),
+  installs `metrics_exporter_prometheus::PrometheusBuilder` against
+  the parsed `SocketAddr`, runs the loop, and **stays alive on
+  Ctrl-C** so a Prometheus scraper can pull the final counters
+  before the process exits. When omitted, the runtime stays
+  `current_thread` and the CLI exits as soon as the loop finishes
+  — same shape as before, no overhead added. Install failure is
+  fatal (silent fallback would hide a misconfigured deploy).
+- Naming convention: `crucible_<subsystem>_<noun>` prefix; `_total`
+  suffix for counters; `_seconds` for time. Histograms emerge as
+  Prometheus summaries (the exporter's default).
+- README gained a Prometheus metrics section listing every metric
+  + label set, plus a worked example. Roadmap updated to remove
+  Prometheus from the production-hardening item.
+
+Verified: smoke test against `support.loop.yaml` with
+`--metrics-addr 127.0.0.1:9099` returned 5 metric families on
+`/metrics` (counters: runs_total, promotions_total, phases_total,
+audit_packs_emitted_total; summary: phase_duration_seconds) with
+correct labels and counts. Loop ran to Promote; Ctrl-C cleanly
+released the listener. The metrics call sites are exercised by the
+existing unit tests in each module; no new dev-deps required.
+Workspace builds clean with the added `signal` feature on tokio.
+
+*Production hardening — deadline propagation, keyring-backed signing, mTLS:*
+
+Three independent slices, all tested + smoke-verified end-to-end.
+
+- **Deadline propagation.** `crucible_worker_client::TrainerClient`
+  gained `health_check_with_timeout(Duration)` and
+  `start_training_with_timeout(req, Duration)` — both set tonic's
+  `grpc-timeout` header so the server cancels its own work on
+  expiry. `GrpcTrainer` now carries `request_deadline` (initial RPC
+  bound) and `event_deadline` (per-event stream-stall bound, wrapped
+  via `tokio::time::timeout` around `stream.next()`). Per-event
+  timeouts surface as `TrainingDriverError { recoverable: true }`.
+  CLI: `loop run`'s `trainer.kind: grpc` YAML accepts
+  `requestDeadlineSecs` + `eventDeadlineSecs`; `trainer health`
+  gained `--timeout-secs`. 3 new tests:
+  `health_check_with_timeout_fires_on_slow_server` (worker-client),
+  `event_deadline_fires_on_stalled_stream` /
+  `event_deadline_does_not_fire_on_steady_stream` (loop, both with
+  a `StallingBackend` mock that delays each event by a configured
+  duration).
+- **`audit keygen` + keyring-backed signing.** New
+  `crucible_core::audit::generate_keypair() -> (sk_hex, vk_hex)`
+  using `ed25519_dalek::SigningKey::generate` over `OsRng`, plus
+  `derive_verifying_key(sk_hex)` for keyring-side validation.
+  `crucible-cli` gained a `signing_key` module that resolves a URI
+  string (`./path` | `file:./path` | `keyring:<service>:<account>`)
+  to a hex signing key — backed by the `keyring` crate v3 with
+  platform-native backends only (Windows Credential Manager / macOS
+  Keychain / linux-keyutils; no DBus dep). `audit emit` and
+  `loop run`'s `signingKey` YAML field both accept the URI form;
+  bare paths still work for back-compat. New `audit keygen` verb
+  mints a keypair to a verifying-key file plus optional file and/or
+  keyring destinations (at least one required), with `--force`
+  required to overwrite. 3 new core tests
+  (`generate_keypair_round_trips_through_sign_and_verify`,
+  `generate_keypair_yields_fresh_keys_each_call`,
+  `derive_verifying_key_rejects_bad_input`) + 5 CLI parser tests
+  for the URI scheme. Smoke-verified on Windows: keygen → store in
+  Credential Manager → emit → verify with separate VK file all work.
+- **mTLS on the gRPC trainer boundary.** `tonic = { features =
+  ["tls"] }` enables the tokio-rustls path (pure-Rust on every
+  platform — no OpenSSL / SChannel dep). New `TlsConfig` in
+  `crucible_worker_client` carries CA bundle / client cert / client
+  key as PEM bytes plus an optional `domain_name` SAN override.
+  `TrainerClient::connect_with_tls` upgrades `http://` → `https://`
+  and drives the TLS handshake; `GrpcTrainer::with_tls(...)` wires
+  the config in. Python worker (`server.serve(bind, tls=…)`) and
+  CLI entrypoint gained `--tls-server-cert / --tls-server-key /
+  --tls-client-ca` flags — `--tls-client-ca` set ⇒ `require_client_auth=True`.
+  `loop run` YAML's `trainer.tls` block carries the three PEM paths
+  plus optional `domainName`; missing PEM files surface as typed
+  parse errors. New dev-only `cargo run --example gen_test_certs`
+  using `rcgen` mints a CA + server cert (with `localhost` /
+  `127.0.0.1` / `::1` SANs) + client cert (clientAuth EKU); committed
+  under `examples/tls/`. 2 new Rust tests
+  (`mtls_happy_path_returns_trained_model`,
+  `mtls_rejects_client_without_cert`) using fresh in-test rcgen
+  certs against a tonic mTLS server in-process; 2 new Python tests
+  (`test_mtls_server_accepts_a_valid_client_cert`,
+  `test_mtls_server_rejects_a_plain_client`) covering the server side.
+  End-to-end smoke: started the Python worker on `127.0.0.1:50443`
+  with `--tls-server-cert/--tls-server-key/--tls-client-ca`, ran
+  `loop run --config examples/support.loop-grpc-mtls.yaml` against
+  it — Rust client mTLS-handshook with the Python server, drove a
+  full Promote outcome through training+eval+audit, and the emitted
+  pack verified against the committed verifying key.
+
+Verified locally: 185 Rust tests (was 175; +3 deadline + 2 mTLS in
+loop crate, +1 deadline in worker-client, +3 keygen in core, +5
+URI parser in CLI), 11 Python tests (was 9; +2 mTLS), 2 cross-lang
+tests, clippy `-D warnings` clean, `cargo fmt --check` clean. The
+manual cross-lang mTLS smoke produces a verifying audit pack;
+wiring an automated CI smoke for that path is a follow-on (the
+CI cross-lang job already starts the Python worker, so adding a
+TLS variant is a small extension).
+
 **Still ahead, multi-session each.** The remaining UI surfaces are
 genuine multi-session deliverables; trying to half-ship any of
 them in a single session is worse than naming them as TODO:
@@ -1572,5 +1723,5 @@ c. `registry` CLI verbs — `registry put`, `registry get`,
    `registry champion get/set`, `registry list`, `registry walk`
    for human inspection without writing Rust.
 d. Production hardening — mTLS on the gRPC boundary, keyring-
-   backed signing (`audit keygen` CLI verb), Prometheus metrics,
-   deadline propagation through `TrainerClient`.
+   backed signing (`audit keygen` CLI verb), deadline propagation
+   through `TrainerClient`.

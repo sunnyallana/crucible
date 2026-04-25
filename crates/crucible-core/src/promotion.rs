@@ -577,13 +577,20 @@ pub fn decide(
     // Hard failure wins over insufficient data: evidence of regression is
     // more decisive than absence of evidence elsewhere. This is the
     // conservative fold and matches how a compliance reviewer reads it.
-    if has_failure {
+    let decision = if has_failure {
         PromotionDecision::Reject { reasons }
     } else if has_insufficient {
         PromotionDecision::NeedsReview { reasons }
     } else {
         PromotionDecision::Promote { reasons }
-    }
+    };
+    let label = match &decision {
+        PromotionDecision::Promote { .. } => "promote",
+        PromotionDecision::Reject { .. } => "reject",
+        PromotionDecision::NeedsReview { .. } => "needs_review",
+    };
+    metrics::counter!("crucible_promotions_total", "decision" => label).increment(1);
+    decision
 }
 
 // ---------------------------------------------------------------------------

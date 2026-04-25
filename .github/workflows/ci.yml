@@ -206,6 +206,19 @@ jobs:
           assert h[0]['decision'] == 'promote'
           print('lineage chain ok')
           "
+          # Exercise the registry CLI verbs against the populated registry.
+          cargo run --quiet --bin crucible -- registry list \
+            --root examples/support-registry | grep '018f5a3c-e7b7-7b7b-b002-000000000011'
+          test "$(cargo run --quiet --bin crucible -- registry champion get \
+            --root examples/support-registry support-triage)" \
+            = "018f5a3c-e7b7-7b7b-b002-000000000011"
+          cargo run --quiet --bin crucible -- registry walk \
+            --root examples/support-registry support-triage \
+            | grep '018f5a3c-e7b7-7b7b-b002-000000000001'
+          cargo run --quiet --bin crucible -- registry verify \
+            --root examples/support-registry \
+            --verifying-key examples/audit-verifying.key \
+            018f5a3c-e7b7-7b7b-b002-000000000011
           rm -rf examples/_tmp_v2 examples/support-registry
 
   # Keeps the published JSON Schemas in sync with the Rust types.

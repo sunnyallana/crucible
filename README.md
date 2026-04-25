@@ -131,7 +131,98 @@ cargo run --bin crucible -- audit verify \
   examples/support.loop-local-audit-pack.json \
   examples/support.loop-local-audit-pack.json.sig \
   --verifying-key examples/audit-verifying.key
+
+# After a `loop run --config support.loop-registry.yaml`, inspect what
+# the orchestrator put in the registry:
+cargo run --bin crucible -- registry list   --root examples/support-registry
+cargo run --bin crucible -- registry champion get --root examples/support-registry support-triage
+cargo run --bin crucible -- registry walk   --root examples/support-registry support-triage
 ```
+
+### Production hardening
+
+**Deadline propagation.** `loop run`'s `trainer.kind: grpc` block
+accepts three independent deadlines: `connectTimeoutSecs` (dial),
+`requestDeadlineSecs` (initial RPC, propagated to the server via
+`grpc-timeout`), and `eventDeadlineSecs` (per-event stall — fires on
+a stalled stream even when the connection is alive). Timeouts map to
+typed `TrainingDriverError` with `recoverable: true` so the
+orchestrator can branch on retry policy. `crucible trainer health`
+also accepts `--timeout-secs`.
+
+**Keyring-backed signing.** The signing key for `audit emit` and
+`loop run` is referenced as a URI:
+
+| Form | Source |
+|---|---|
+| `./audit-signing.key` (bare path) | filesystem |
+| `file:./audit-signing.key` | filesystem (explicit) |
+| `keyring:<service>:<account>` | OS-native keyring (Windows Credential Manager / macOS Keychain / linux-keyutils) |
+
+Mint a fresh ed25519 keypair into the OS keyring with:
+
+```bash
+cargo run --bin crucible -- audit keygen \
+  --verifying-key-out path/to/verifying.key \
+  --keyring crucible-prod:default
+# verifying.key (public) is safe to commit / distribute
+# the signing key (private) lives in the OS keyring only
+```
+
+`--signing-key-out <path>` is also accepted for filesystem storage;
+at least one destination must be set, and existing files are not
+overwritten without `--force`.
+
+**mTLS on the gRPC trainer boundary.** Both the Rust client and the
+Python worker support mutual TLS:
+
+```bash
+# Mint a dev PKI (CA + server + client certs):
+cargo run --example gen_test_certs -- examples/tls
+
+# Run the worker with mTLS required:
+python -m crucible_trainer \
+  --bind 127.0.0.1:50443 \
+  --tls-server-cert examples/tls/server.crt \
+  --tls-server-key  examples/tls/server.key \
+  --tls-client-ca   examples/tls/ca.crt
+
+# Run the loop with mTLS:
+cargo run --bin crucible -- loop run \
+  --config examples/support.loop-grpc-mtls.yaml
+```
+
+The committed PEMs under `examples/tls/` are dev fixtures —
+production deployments substitute their own PKI. The loop YAML's
+`trainer.tls` block carries the three PEM paths plus an optional
+`domainName` SAN override for IP-dialed deployments.
+
+### Prometheus metrics
+
+`loop run` accepts an optional `--metrics-addr <host:port>` flag. When set,
+the CLI exposes a Prometheus scrape endpoint on `/metrics` for the duration
+of the run, then **stays alive on Ctrl-C** so a scraper can pull the final
+counters before the process exits. When omitted, every metric macro is a
+no-op — zero overhead for one-shot CLI runs.
+
+```bash
+cargo run --bin crucible -- loop run \
+  --config examples/support.loop.yaml \
+  --metrics-addr 127.0.0.1:9099 &
+curl -s http://127.0.0.1:9099/metrics
+# Ctrl-C the loop process to shut down the exporter.
+```
+
+| Metric | Type | Labels |
+|---|---|---|
+| `crucible_loop_runs_total` | counter | `outcome` ∈ {`no_drift`, `training_failed`, `eval_failed`, `promoted`, `rejected`, `needs_review`} |
+| `crucible_loop_phases_total` | counter | `phase` ∈ {`drift_check`, `train`, `eval`, `promote`, `audit`} × `outcome` ∈ {`ok`, `failed`} |
+| `crucible_loop_phase_duration_seconds` | summary | `phase` (same set as above) |
+| `crucible_promotions_total` | counter | `decision` ∈ {`promote`, `reject`, `needs_review`} |
+| `crucible_drift_evaluations_total` | counter | `outcome` ∈ {`tripped`, `insufficient`, `ok`} |
+| `crucible_drift_signal_value` | gauge | `signal`, `kind` |
+| `crucible_drift_signal_trips_total` | counter | `signal`, `kind` |
+| `crucible_audit_packs_emitted_total` | counter | (none) |
 
 ### Studio (desktop UI)
 
@@ -283,9 +374,8 @@ The next CPU-runnable items, in priority order:
    MSI/DMG/AppImage targets.
 4. **`registry` CLI verbs** — `registry put` / `get` / `champion
    get/set` / `list` / `walk` for human inspection.
-5. **Production hardening** — mTLS on gRPC, keyring-backed signing
-   (via `audit keygen` CLI), Prometheus metrics export, deadline
-   propagation through `TrainerClient`.
+5. **Operator hardening** — keyring rotation UX, signed cert pinning
+   for the trainer boundary, audit-pack rendering to PDF.
 
 GPU-gated:
 

@@ -1,0 +1,74 @@
+# Loop config that drives a live Python trainer worker over **mTLS**.
+#
+# Enable on the worker side with:
+#   python -m crucible_trainer \
+#     --bind 127.0.0.1:50443 \
+#     --tls-server-cert examples/tls/server.crt \
+#     --tls-server-key examples/tls/server.key \
+#     --tls-client-ca examples/tls/ca.crt
+#
+# Then run:
+#   cargo run --bin crucible -- loop run \
+#     --config examples/support.loop-grpc-mtls.yaml
+#
+# The committed PEMs under `examples/tls/` are dev fixtures, minted
+# via `cargo run --example gen_test_certs -- examples/tls`. They are
+# **NOT** for production — operators bring their own PKI.
+
+schemaVersion: "1.0"
+
+runId: 018f5a3c-e7b7-7b7b-b002-000000000000
+packId: 018f5a3c-e7b7-7b7b-b002-000000000001
+createdAt: "2026-04-25T15:00:00Z"
+
+modelRef:
+  name: Support triage classifier (mTLS smoke)
+  base: meta-llama/Llama-3.1-8B-Instruct
+  version: v17
+  format: safetensors
+  adapter: lora-r16-a32
+
+evalSetRef:
+  id: 018f5a3c-e7b7-7b7b-a005-000000000000
+  version: "1"
+
+trigger:
+  kind: scheduled
+
+promotionRule: ./support.local-model.yaml
+championScores: ./support.local-champion-scores.json
+
+trainer:
+  kind: grpc
+  addr: 127.0.0.1:50443
+  connectTimeoutSecs: 10
+  requestDeadlineSecs: 30
+  # Per-event deadline 60s — plenty of headroom for the dry-run.
+  eventDeadlineSecs: 60
+  request:
+    baseModel: meta-llama/Llama-3.1-8B-Instruct
+    adapter:
+      kind: lora
+      r: 16
+      alpha: 32
+    datasetRef: support-tickets-2026Q2
+    epochs: 1
+    batchSize: 4
+    seedMaterial: support-triage-mtls-seed
+  tls:
+    caPem: ./tls/ca.crt
+    clientCertPem: ./tls/client.crt
+    clientKeyPem: ./tls/client.key
+    # Server cert has both DNS:localhost and IP:127.0.0.1 SANs.
+    # Override here so the SNI matches the DNS form regardless of
+    # how `addr` is written.
+    domainName: localhost
+
+evaluator:
+  kind: local
+  evalSet: ./support.local-eval.yaml
+  candidateOutputs: ./support.local-candidate-outputs.json
+
+signingKey: ./audit-signing.key
+
+out: ./support.loop-grpc-mtls-audit-pack.json
